@@ -603,6 +603,13 @@ describe("createDepinDeviceIdentity", () => {
   });
 
   describe("openReply", () => {
+    it("rejects format 3 before invoking the protocol 2 firmware", async () => {
+      const { device, calls } = createFaithfulDevice();
+      const identity = await createDepinDeviceIdentity(device, baseOptions);
+      const before = calls.length;
+      await expect(identity.openReply("0003" + "ab".repeat(100))).rejects.toMatchObject({ code: "UNSUPPORTED_PROTOCOL" });
+      expect(calls.length).toBe(before);
+    });
     it("decrypts through the device and rejects oversized envelopes", async () => {
       const { device } = createFaithfulDevice({ maxDecryptBytes: 64 });
       const identity = await createDepinDeviceIdentity(device, baseOptions);

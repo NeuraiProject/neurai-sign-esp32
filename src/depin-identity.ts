@@ -2,7 +2,7 @@
  * ESP32 → DePIN identity adapter (protocol 2).
  *
  * Turns a NeuraiHW device into an identity usable by
- * `@neuraiproject/neurai-depin-msg` >= 3.1.0 without the private key ever
+ * `@neuraiproject/neurai-depin-msg` 3.x without the private key ever
  * leaving the chip. The interface is STRUCTURAL: this module has no runtime
  * dependency on depin-msg; it just returns an object with the shape those
  * flows consume (`address`, `publicKey`, `signMessage`, `signDigest`,
@@ -828,6 +828,9 @@ export async function createDepinDeviceIdentity(
           "A hardware identity needs the structured signing context (depin-msg >= 3.1.0)"
         );
       }
+      if (!["request", "get", "clear"].includes(context.kind)) {
+        throw new DepinDeviceIdentityError("UNSUPPORTED_PROTOCOL", "Firmware supports DePIN protocol 2 signing contexts only");
+      }
       const preliminaryCommand: DepinSignAuthCommand =
         context.kind === "request"
           ? {
@@ -967,6 +970,12 @@ export async function createDepinDeviceIdentity(
     },
 
     async openReply(encryptedHex) {
+      if (typeof encryptedHex === "string" && encryptedHex.startsWith("0003")) {
+        throw new DepinDeviceIdentityError(
+          "UNSUPPORTED_PROTOCOL",
+          "This firmware cannot open context-bound DePIN format 3 envelopes"
+        );
+      }
       if (typeof encryptedHex !== "string" || !/^[0-9a-f]*$/.test(encryptedHex) ||
           encryptedHex.length % 2 !== 0 || encryptedHex.length === 0) {
         throw new DepinDeviceIdentityError(

@@ -223,7 +223,13 @@ console.log(bip32.master_fingerprint); // "a1b2c3d4"
 console.log(bip32.path);              // "m/44'/1900'/0'"
 ```
 
-### DePIN chat identity (sign/decrypt on the device)
+### DePIN messaging compatibility
+
+The supported messaging target is SDK 5 with RPC 6 and ECIES envelope format 3. Messaging on the ESP32 will become available after the firmware and adapter implement both contracts. Until then, use a software identity with SDK 5. The adapter rejects RPC 6 authentication and format 3 decryption before sending either command to the device.
+
+Development and integration tests use `@neuraiproject/neurai-depin-msg@^5.0.0`. The published adapter has no runtime dependency on the messaging SDK.
+
+### Legacy DePIN chat identity (protocol 2 firmware)
 
 The device holds a **dedicated DePIN chat identity** on BIP44 account `100'`
 (`m/44'/<coin>'/100'/0/0`), separate from the funds account, so a wallet can
@@ -283,36 +289,9 @@ await device.depinSessionEnd();
 > the freshness of `timestamp` — the host supplies it and the chip only validates
 > the message structure and channel/sender scope.
 
-### DePIN protocol 2: use the device as a messaging identity
+### Protocol 2 device session reference
 
-The calls above are the raw device commands. For the full **DePIN Messaging
-Protocol 2** flows (challenge → receive → publish → purge) there is an adapter
-that turns the device into an identity consumable by
-[`@neuraiproject/neurai-depin-msg`](https://www.npmjs.com/package/@neuraiproject/neurai-depin-msg)
-`>= 3.1.0`, without the private key ever leaving the chip:
-
-```javascript
-import { createDepinDeviceIdentity } from "@neuraiproject/neurai-sign-esp32";
-import { requestDepinChallenge, receiveDepinMessages } from "@neuraiproject/neurai-depin-msg";
-
-// Opens (or reuses) a session for the token and validates the announced
-// identity against the network you expect. ONE physical approval.
-const identity = await createDepinDeviceIdentity(device, {
-  token: "&NEURAI.CHAT",
-  expectedNetwork: "test",                      // must match the app's network
-  sessionPermissions: ["receive", "publish"],   // default: ["receive"]
-  ttlMinutes: 15,
-});
-
-// From here it is an ordinary depin-msg identity.
-const challenge = await requestDepinChallenge({
-  rpc, identity, token: "&NEURAI.CHAT", poolPublicKey,
-});
-const page = await receiveDepinMessages({
-  rpc, identity, token: "&NEURAI.CHAT", challenge: challenge.challenge,
-  poolPublicKey, network: "test", limit: 25,
-});
-```
+The following permissions and commands describe the existing firmware interface. Applications targeting RPC 6 should use the compatibility information above.
 
 **Session permissions.** They are independent capabilities, because a session
 approved for reading must not be able to publish in the owner's name or purge
@@ -364,11 +343,6 @@ await identity.session.ensure({ minRemainingSeconds: 60 });
 > `depin_sign_auth` and session permissions are **not implemented in current
 > firmware yet** — the contract they must satisfy is specified, and exercised
 > by a cryptographically faithful device mock, in this package's tests.
-> `@neuraiproject/neurai-depin-msg@3.1.3` is published and required for
-> installing this repository from scratch or publishing `neurai-sign-esp32@0.7.1`.
-> The package has no runtime dependency on `neurai-depin-msg`; it is a `^3.1.3`
-> development dependency used only by the integration tests. The package gate
-> validates the adapter from a clean `neurai-sign-esp32` tarball.
 
 ### Provision an unconfigured device (`setup_seed`)
 
