@@ -913,6 +913,16 @@ ArduinoJson parser was checked on the host up to MAX_MONEY; this does not replac
 an on-device signing and display check of the firmware installed on your ESP32.
 No global bigint JSON serializer is required.
 
+## Upgrading to 0.9.1
+
+`getDeviceState()` (and `waitUntilReady()`) classify current firmware
+correctly. That firmware answers `ping` in every state, so 0.9.0 always
+reported `ready`, also for a locked or unconfigured device, and
+`waitUntilReady()` returned before the owner created the PIN. The state now comes
+from `depin_session_status` without a key, a gated command that never prompts
+and changes nothing. Firmware that gated `ping` itself is still classified from
+the `ping` error.
+
 ## Upgrading to 0.9.0
 
 DePIN messaging moves to RPC 6 and format-3 envelopes, with NeuraiHW firmware

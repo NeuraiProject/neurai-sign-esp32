@@ -118,64 +118,66 @@ describe("setupSeed", () => {
   });
 });
 
+const PONG = {
+  status: "success",
+  device: "NeuraiHW",
+  version: "0.1.0",
+  firmware_version: "1.1.0",
+  chip: "ESP32-S3",
+} as DeviceResponse;
+const LOCKED = { status: "error", message: "Device locked: enter PIN on device" } as DeviceResponse;
+const UNCONFIGURED = {
+  status: "error",
+  message: "Device not configured: use setup_seed or set up on device",
+} as DeviceResponse;
+const NO_SESSION = { status: "success", active: false } as DeviceResponse;
+
 describe("getDeviceState", () => {
-  it("maps ping success to ready", async () => {
-    const { transport } = createMockTransport([
-      {
-        status: "success",
-        device: "NeuraiHW",
-        version: "0.1.0",
-        firmware_version: "1.1.0",
-        chip: "ESP32-S3",
-      },
-    ]);
+  it("is ready when the gated probe passes", async () => {
+    const { transport, sent } = createMockTransport([PONG, NO_SESSION]);
     const device = new NeuraiESP32({ transport });
     expect(await device.getDeviceState()).toBe("ready");
+    expect(sent).toEqual([
+      { action: "ping" },
+      { action: "depin_session_status", session_key: "" },
+    ]);
   });
 
-  it("maps the gate errors to locked / unconfigured", async () => {
-    const { transport } = createMockTransport([
-      { status: "error", message: "Device locked: enter PIN on device" },
-      {
-        status: "error",
-        message: "Device not configured: use setup_seed or set up on device",
-      },
-    ]);
+  it("classifies the gate errors of current firmware, which answers ping in every state", async () => {
+    const { transport } = createMockTransport([PONG, LOCKED, PONG, UNCONFIGURED]);
     const device = new NeuraiESP32({ transport });
     expect(await device.getDeviceState()).toBe("locked");
     expect(await device.getDeviceState()).toBe("unconfigured");
   });
 
-  it("rethrows unrelated errors", async () => {
-    const { transport } = createMockTransport([
-      { status: "error", message: "Unknown action" },
-    ]);
+  it("classifies firmware that gates ping itself", async () => {
+    const { transport, sent } = createMockTransport([LOCKED, UNCONFIGURED]);
     const device = new NeuraiESP32({ transport });
-    await expect(device.getDeviceState()).rejects.toThrow("Unknown action");
+    expect(await device.getDeviceState()).toBe("locked");
+    expect(await device.getDeviceState()).toBe("unconfigured");
+    expect(sent).toHaveLength(2);
+  });
+
+  it("is ready when the firmware does not know the probe (past the gate)", async () => {
+    const { transport } = createMockTransport([PONG, { status: "error", message: "Unknown action" }]);
+    expect(await new NeuraiESP32({ transport }).getDeviceState()).toBe("ready");
+  });
+
+  it("rethrows unrelated errors", async () => {
+    const { transport } = createMockTransport([{ status: "error", message: "Unknown action" }]);
+    await expect(new NeuraiESP32({ transport }).getDeviceState()).rejects.toThrow("Unknown action");
   });
 });
 
 describe("waitUntilReady", () => {
   it("polls until the device reports ready", async () => {
-    const { transport, sent } = createMockTransport([
-      {
-        status: "error",
-        message: "Device not configured: use setup_seed or set up on device",
-      },
-      { status: "error", message: "Device not configured: use setup_seed or set up on device" },
-      {
-        status: "success",
-        device: "NeuraiHW",
-        version: "0.1.0",
-        firmware_version: "1.1.0",
-        chip: "ESP32-S3",
-      },
-    ]);
+    // setup_seed accepted: the device is locked until the owner creates the PIN.
+    const { transport, sent } = createMockTransport([PONG, LOCKED, PONG, LOCKED, PONG, NO_SESSION]);
     const device = new NeuraiESP32({ transport });
 
     const state = await device.waitUntilReady({ pollMs: 1, timeoutMs: 1000 });
     expect(state).toBe("ready");
-    expect(sent).toHaveLength(3);
+    expect(sent).toHaveLength(6);
   });
 
   it("throws on timeout with the last state", async () => {

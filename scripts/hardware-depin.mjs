@@ -12,11 +12,10 @@
 // --member (the DePIN address holds a pool token and has revealed its key) it
 // also sends a group message and reads it back. Prints no keys or session secrets.
 
-import { execFileSync } from "node:child_process";
-import { open } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import * as sdk from "@neuraiproject/neurai-depin-msg";
 import { NeuraiESP32, SerialProtocol, createDepinDeviceClient } from "../dist/index.js";
+import { TtyChannel } from "./tty-channel.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -30,47 +29,6 @@ const { values: args } = parseArgs({
 });
 for (const name of ["port", "token", "pool-root", "pool-key"]) {
   if (!args[name]) throw new Error(`--${name} is required`);
-}
-
-/** IByteChannel over a Linux tty. */
-class TtyChannel {
-  constructor(path) {
-    this.path = path;
-    this.handle = null;
-    this.listener = () => {};
-    this.reading = false;
-  }
-  get isOpen() {
-    return this.handle !== null;
-  }
-  onData(handler) {
-    this.listener = handler;
-  }
-  async open() {
-    execFileSync("stty", ["-F", this.path, "115200", "raw", "-echo", "-hupcl"]);
-    this.handle = await open(this.path, "r+");
-    this.reading = true;
-    (async () => {
-      const buffer = Buffer.alloc(4096);
-      while (this.reading && this.handle) {
-        try {
-          const { bytesRead } = await this.handle.read(buffer, 0, buffer.length, null);
-          if (bytesRead > 0) this.listener(Uint8Array.from(buffer.subarray(0, bytesRead)));
-        } catch {
-          break;
-        }
-      }
-    })();
-  }
-  async write(data) {
-    await this.handle.write(data);
-  }
-  async close() {
-    this.reading = false;
-    const handle = this.handle;
-    this.handle = null;
-    await handle?.close();
-  }
 }
 
 const rpc = async (request) => {
@@ -92,10 +50,8 @@ const device = new NeuraiESP32({ transport: new SerialProtocol(new TtyChannel(ar
 await device.connect();
 let client = null;
 try {
-  // `ping` answers even while locked; this gated, prompt-free call does not.
-  await device.depinSessionStatus().catch((error) => {
-    throw new Error(`${error.message}: configure and unlock the device first`);
-  });
+  const state = await device.getDeviceState();
+  if (state !== "ready") throw new Error(`device is ${state}: configure and unlock it first`);
   const support = await device.getDepinSupport();
   check(true, "firmware advertises DePIN RPC 6 and format 3", `max ${support.maxDecryptBytes} bytes`);
 

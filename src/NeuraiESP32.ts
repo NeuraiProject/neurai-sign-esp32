@@ -131,24 +131,32 @@ export class NeuraiESP32 {
   }
 
   /**
-   * Coarse device state, derived from `ping` and the firmware's gate errors:
-   * `ready` (keys derived, normal commands work), `locked` (encrypted seed
-   * stored, PIN not entered yet — ask the user to unlock on the device) or
-   * `unconfigured` (no seed stored — {@link setupSeed} or the on-device wizard
-   * applies). Safe to poll; never prompts on the device.
+   * Coarse device state: `ready` (keys derived, normal commands work),
+   * `locked` (encrypted seed stored, PIN not entered yet — ask the user to
+   * unlock on the device) or `unconfigured` (no seed stored — {@link setupSeed}
+   * or the on-device wizard applies). Safe to poll; never prompts on the device.
    *
-   * Firmware predating the security layer answers `ping` successfully in every
-   * state, so it reports `ready`.
+   * Current firmware answers `ping` in every state, so the state comes from a
+   * second, gated command that never prompts: `depin_session_status` without a
+   * key, which reveals nothing and changes nothing. Firmware that gated `ping`
+   * itself is classified from the `ping` error. Firmware that does not know the
+   * probe has already passed the gate when it answers `Unknown action`, so it is
+   * `ready`.
    */
   async getDeviceState(): Promise<DeviceState> {
-    const response = await this.serial.sendCommand({ action: "ping" }, 5000);
-    if (response.status !== "error") {
-      return "ready";
-    }
-    const message = ((response as IErrorResponse).message ?? "").toLowerCase();
+    const pong = await this.serial.sendCommand({ action: "ping" }, 5000);
+    if (pong.status === "error") return this.gateState(pong as IErrorResponse);
+    const probe = await this.serial.sendCommand({ action: "depin_session_status", session_key: "" }, 5000);
+    if (probe.status !== "error") return "ready";
+    if (/^unknown action$/i.test((probe as IErrorResponse).message ?? "")) return "ready";
+    return this.gateState(probe as IErrorResponse);
+  }
+
+  private gateState(response: IErrorResponse): DeviceState {
+    const message = (response.message ?? "").toLowerCase();
     if (message.includes("locked")) return "locked";
     if (message.includes("not configured")) return "unconfigured";
-    throw new Error(`Device error: ${(response as IErrorResponse).message}`);
+    throw new Error(`Device error: ${response.message}`);
   }
 
   /**
