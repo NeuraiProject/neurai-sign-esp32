@@ -55,15 +55,23 @@ try {
   const support = await device.getDepinSupport();
   check(true, "firmware advertises DePIN RPC 6 and format 3", `max ${support.maxDecryptBytes} bytes`);
 
-  console.log("Approve the DePIN session on the device…");
-  client = await createDepinDeviceClient({
-    device,
-    sdk,
-    rpc,
-    token: args.token,
-    poolRoot: args["pool-root"],
-    poolPubKey: args["pool-key"],
-  });
+  // The approval screen times out after about 30 s; ask again a few times.
+  for (let attempt = 1; ; attempt++) {
+    console.log("Approve the DePIN session on the device…");
+    try {
+      client = await createDepinDeviceClient({
+        device,
+        sdk,
+        rpc,
+        token: args.token,
+        poolRoot: args["pool-root"],
+        poolPubKey: args["pool-key"],
+      });
+      break;
+    } catch (error) {
+      if (!/user_declined/.test(error.message) || attempt >= 10) throw error;
+    }
+  }
   check(true, "bootstrap verified by the device", `pool ${client.pool.poolRoot}, height ${client.pool.info.membership_height}`);
   console.log(`DePIN address: ${client.identity.address}`);
 
@@ -132,9 +140,18 @@ try {
     }
     check(found?.ok === true && found.content === content, "message read back and opened by the device");
   }
+} catch (error) {
+  check(false, "unexpected error", error.message);
 } finally {
-  if (client) await client.end().catch(() => undefined);
-  await device.disconnect();
+  console.log(failures ? `${failures} check(s) failed` : "All checks passed");
+  // Cleanup must not keep the process alive if the device stops answering.
+  setTimeout(() => process.exit(failures ? 1 : 0), 15000).unref();
+  if (client) {
+    await client.end().then(
+      () => console.log("Session ended"),
+      (error) => console.log(`Could not end the session: ${error.message}`)
+    );
+  }
+  await Promise.race([device.disconnect(), new Promise((resolve) => setTimeout(resolve, 2000))]);
+  process.exit(failures ? 1 : 0);
 }
-console.log(failures ? `${failures} check(s) failed` : "All checks passed");
-process.exit(failures ? 1 : 0);

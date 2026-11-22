@@ -244,8 +244,8 @@ command is sent.
 import * as sdk from "@neuraiproject/neurai-depin-msg";
 import { NeuraiESP32, createDepinDeviceClient } from "@neuraiproject/neurai-sign-esp32";
 
-// The node (or proxy) endpoint. The transport must return the complete
-// JSON-RPC response, because the device verifies it, including its id.
+// The node or proxy endpoint. Return the parsed JSON body without unwrapping
+// `result`: a JSON-RPC envelope and the proxy's `{ result }` both work.
 const rpc = async (request) => {
   const response = await fetch("https://rpc-testnet.neurai.org/rpc", {
     method: "POST",
@@ -912,6 +912,14 @@ those strings. The reviewed firmware reads `amount` using ArduinoJson
 ArduinoJson parser was checked on the host up to MAX_MONEY; this does not replace
 an on-device signing and display check of the firmware installed on your ESP32.
 No global bigint JSON serializer is required.
+
+## Upgrading to 0.9.2
+
+`createDepinDeviceClient` works through `neurai-rpc-proxy`, which answers
+`{ result }` without the JSON-RPC envelope. The client accepts that form as well
+as a full envelope (whose `id` must match) and restores the envelope the device
+expects. The device still authenticates every reply through the pool signature
+over the request hash.
 
 ## Upgrading to 0.9.1
 

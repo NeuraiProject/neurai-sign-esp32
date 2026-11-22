@@ -318,6 +318,29 @@ describe("createDepinDeviceClient", () => {
     expect(client.identity.address).toBe(w.me.address);
   });
 
+  it("accepts the proxy form without a JSON-RPC envelope", async () => {
+    const w = await world();
+    const rpc = w.rpc;
+    w.rpc = async (call) => ({ result: ((await rpc(call)) as { result: unknown }).result });
+    const client = await connect(w);
+    await client.sendGroupMessage("via proxy");
+    const page = await client.receive();
+    expect(page.messages[0]).toMatchObject({ ok: true, content: "via proxy" });
+    // The device always receives a complete envelope with its own id.
+    const opens = w.commands.filter((c) => c.action === "depin_open_reply");
+    expect(opens.every((c) => (c.reply as { error: unknown; id: string }).error === null && typeof (c.reply as { id: string }).id === "string")).toBe(true);
+  });
+
+  it("surfaces a proxy error", async () => {
+    const w = await world();
+    const rpc = w.rpc;
+    let failing = false;
+    w.rpc = async (call) => (failing ? { error: "No healthy RPC node available" } : rpc(call));
+    const client = await connect(w);
+    failing = true;
+    await expect(client.receive()).rejects.toMatchObject({ code: "POOL_ERROR" });
+  });
+
   it("requires SDK 5", async () => {
     const w = await world();
     await expect(

@@ -38,9 +38,11 @@ export interface DepinJsonRpcRequest {
 }
 
 /**
- * Sends one JSON-RPC request to the node (or proxy) and resolves with the
- * complete parsed JSON-RPC response object, `{ result, error, id }`. It must
- * not unwrap `result`: the device verifies the whole reply.
+ * Sends one JSON-RPC request to the node or proxy and resolves with the parsed
+ * JSON body. Both a JSON-RPC envelope (`{ result, error, id }`, whose `id` must
+ * then match) and the `neurai-rpc-proxy` form (`{ result }` or `{ error }`) are
+ * accepted; do not unwrap `result`. The device authenticates the reply through
+ * the pool signature over the request hash inside `result`.
  */
 export type DepinJsonRpcTransport = (request: DepinJsonRpcRequest) => Promise<unknown>;
 
@@ -260,13 +262,19 @@ export async function createDepinDeviceClient(
         ...request,
         timestamp_ms: nowMs(),
       } as DepinDeviceRpcRequest);
-      const reply = await rpc({ jsonrpc: "1.0", id: prepared.id, method: request.method, params: prepared.params });
-      if (!isObject(reply) || reply.id !== prepared.id) {
+      const answer = await rpc({ jsonrpc: "1.0", id: prepared.id, method: request.method, params: prepared.params });
+      if (!isObject(answer) || (answer.id !== undefined && answer.id !== prepared.id)) {
         throw new DepinDeviceError("POOL_ERROR", "The node reply does not answer the prepared request");
       }
-      if (reply.error !== null && reply.error !== undefined) {
-        throw new DepinDeviceError("POOL_ERROR", `The node returned an error: ${JSON.stringify(reply.error)}`);
+      if (answer.error !== null && answer.error !== undefined) {
+        throw new DepinDeviceError("POOL_ERROR", `The node returned an error: ${JSON.stringify(answer.error)}`);
       }
+      if (!isObject(answer.result)) {
+        throw new DepinDeviceError("POOL_ERROR", "The node reply has no RPC 6 result");
+      }
+      // The device expects a JSON-RPC envelope with its request id. A proxy
+      // drops the envelope; the id is only a correlation field, so restore it.
+      const reply = { result: answer.result, error: null, id: prepared.id };
       const replyBytes = new TextEncoder().encode(JSON.stringify(reply)).length;
       if (replyBytes + LINE_OVERHEAD_BYTES > MAX_DEVICE_LINE_BYTES) {
         throw new DepinDeviceError(
