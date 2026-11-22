@@ -68,8 +68,8 @@ For classic HTML pages without ESM imports, load the global bundle:
 <script src="./dist/NeuraiSignESP32.global.js"></script>
 <script>
   const device = new window.NeuraiSignESP32.NeuraiESP32();
-  // The IIFE exposes the DePIN adapter too:
-  // window.NeuraiSignESP32.createDepinDeviceIdentity(device, options)
+  // The IIFE exposes the DePIN client too:
+  // window.NeuraiSignESP32.createDepinDeviceClient({ device, sdk, rpc, ... })
 </script>
 ```
 
@@ -223,126 +223,115 @@ console.log(bip32.master_fingerprint); // "a1b2c3d4"
 console.log(bip32.path);              // "m/44'/1900'/0'"
 ```
 
-### DePIN messaging compatibility
+### DePIN messaging (RPC 6, envelope format 3)
 
-The supported messaging target is SDK 5 with RPC 6 and ECIES envelope format 3. Messaging on the ESP32 will become available after the firmware and adapter implement both contracts. Until then, use a software identity with SDK 5. The adapter rejects RPC 6 authentication and format 3 decryption before sending either command to the device.
+The device holds a dedicated DePIN identity on BIP44 account `100'`
+(`m/44'/<coin>'/100'/0/0`), separate from the funds account, and runs the
+pool protocol itself. It signs every RPC 6 request, verifies the pinned pool's
+signed replies and opens format-3 envelopes with its DePIN key. The host
+transports JSON-RPC and performs public-key work with
+[`@neuraiproject/neurai-depin-msg`](https://www.npmjs.com/package/@neuraiproject/neurai-depin-msg) 5:
+recipient checks, content encryption and sender-signature verification. The
+private key never leaves the chip.
 
-Development and integration tests use `@neuraiproject/neurai-depin-msg@^5.0.0`. The published adapter has no runtime dependency on the messaging SDK.
+It requires NeuraiHW firmware built with NeuraiDepinMsg 2.0.0 that advertises
+`depin_rpc_v6`, `depin_message_v3`, `depin_bulk_decrypt_b64`,
+`depin_ecies_format: 3` and `depin_rpc_version: 6` in `ping`. Anything else is
+refused with `DepinDeviceError` code `UNSUPPORTED_FIRMWARE` before a DePIN
+command is sent.
 
-### Legacy DePIN chat identity (protocol 2 firmware)
+```ts
+import * as sdk from "@neuraiproject/neurai-depin-msg";
+import { NeuraiESP32, createDepinDeviceClient } from "@neuraiproject/neurai-sign-esp32";
 
-The device holds a **dedicated DePIN chat identity** on BIP44 account `100'`
-(`m/44'/<coin>'/100'/0/0`), separate from the funds account, so a wallet can
-chat over Neurai DePIN messaging without ever exposing its mnemonic. Signing and
-decryption happen **on the chip**.
+// The node (or proxy) endpoint. The transport must return the complete
+// JSON-RPC response, because the device verifies it, including its id.
+const rpc = async (request) => {
+  const response = await fetch("https://rpc-testnet.neurai.org/rpc", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  return response.json();
+};
 
-Feature-detect first — `ping()` advertises `capabilities`: `"depin_identity"`
-(identity + session) and `"depin_message"` (on-device `depinSign`/`depinDecrypt`).
-Firmware 0.5.11 also advertises `"depin_bulk_decrypt_b64"` and
-`depin_max_decrypt_bytes` (currently 32768). This library negotiates those
-automatically on the first decrypt: it preserves the public hex API, but sends
-valid inputs in Base64 when supported, avoiding hex's 2× serial expansion.
+const device = new NeuraiESP32();
+await device.connect();
 
-```javascript
-const { capabilities = [] } = await device.ping();
-if (!capabilities.includes("depin_identity")) throw new Error("update firmware");
-
-// 1) Open a session on the channel token — ONE physical approval on the device.
-//    While active the device reveals its identity and auto-signs/decrypts on
-//    this channel (bounded by an idle timeout, a hard cap, and a rate limit).
-const session = await device.depinSessionBegin("&NEURAI.CHAT", {
-  ttlMinutes: 15,   // idle window (1–60, default 15)
-  ratePerMin: 100,  // in-session sign/decrypt cap (default 100)
-});
-console.log(session.expires_in_s, session.max_session_s, session.rate_per_min);
-
-// 2) Read the chat identity (no per-call prompt while the session is open).
-//    This is what a hardware wallet uses instead of deriving from a mnemonic.
-const id = await device.getDepinIdentity();
-console.log(id.address, id.pubkey, id.path, id.network); // "xna" | "xna-test"
-
-// 3) Sign an outgoing message. The host does the recipient-pubkey ECIES
-//    encryption and passes the fields; the device builds the canonical
-//    CDepinMessage preimage and returns the DER signature.
-const { signature, op_count } = await device.depinSign({
-  token: "&NEURAI.CHAT",
-  sender: id.address,                 // must equal the device's DePIN address
-  timestamp: Math.floor(Date.now() / 1000),
-  messageType: 1,                     // 1 = direct (DATA), 2 = group (BROADCAST)
-  encryptedPayload: eciesPayloadHex,  // built host-side
+// One physical approval on the device: channel, address family, pool root and pool key.
+const client = await createDepinDeviceClient({
+  device,
+  sdk,
+  rpc,
+  token: "&POOL/CHANNEL",
+  poolRoot: "&POOL",
+  poolPubKey: "02…", // 66 hex characters, from a trusted channel
 });
 
-// 4) Decrypt an incoming CDepinMessage addressed to this identity.
-//    GCM-authenticated; the sender's signature is verified host-side.
-const { plaintext_b64 } = await device.depinDecrypt(cdepinMessageHex);
+await client.sendGroupMessage("Hello everyone!");
+await client.sendPrivateMessage("t…", "Hello privately!");
 
-// For a privacy-wrapped server response { encrypted: "<hex>" }, decrypt the
-// bare ECIES payload. Oversize payloads are rejected locally with a clear
-// error; paginate the server response instead of risking a device reset.
-const result = await device.depinDecryptPayload(encryptedPayloadHex);
+let cursor = null; // persist page.cursor to resume the stream
+const page = await client.receive({ cursor, limit: 2 });
+for (const message of page.messages) {
+  if (message.ok) console.log(message.sender, message.content);
+}
+cursor = page.cursor;
 
-// 5) End the session when done (also revoked on lock / USB disconnect / timeout).
-await device.depinSessionEnd();
+await client.end();
 ```
 
-> **Note on time:** the device has no real-time clock, so it does **not** check
-> the freshness of `timestamp` — the host supplies it and the chip only validates
-> the message structure and channel/sender scope.
+What the client checks:
 
-### Protocol 2 device session reference
+- **Bootstrap.** `depingetmsginfo` goes through the device, which checks the
+  pool signature against the pinned key. The client then requires protocol 6,
+  format 3, the pinned pool root and key, and the device's network genesis.
+- **Sending.** The recipient directory is checked with the SDK (each key
+  against its address, the sender included, the pool's recipient limit). The
+  SDK encrypts the content; the device rebuilds the format-3 digest, which binds
+  its genesis, the token, the sender, the timestamp and the type, and signs it.
+  The client verifies that signature before the device wraps the message for
+  the pool. The pool must acknowledge the same message hash.
+- **Receiving.** Each row's sender signature is verified with the SDK before the
+  device is asked to open it. A row that fails is returned with `ok: false` and
+  a `reason`, and counted in `page.rejected`. The cursor must stay on the same
+  stream and never go back, and admission sequences must increase.
 
-The following permissions and commands describe the existing firmware interface. Applications targeting RPC 6 should use the compatibility information above.
+Keep pages small (the default is 2 rows): every reply crosses the 48 KiB serial
+line, and the client refuses a reply that does not fit with code `TOO_LARGE`.
 
-**Session permissions.** They are independent capabilities, because a session
-approved for reading must not be able to publish in the owner's name or purge
-the pool:
+#### Device calls
 
-| Permission | Authorises |
-| --- | --- |
-| `receive` | `DEPIN-REQ` (type `receive`) and `DEPIN-GET` — reading |
-| `publish` | `depin_sign` — publishing messages |
-| `admin` | `DEPIN-REQ` (type `admin`) and `DEPIN-CLEAR` — purging |
+`createDepinDeviceClient` is built on these `NeuraiESP32` methods, which can be
+used directly:
 
-Decryption is inherent to **any** live session, so say so when asking for
-approval. An omitted list grants only `["receive"]`, never `admin`. Requesting
-a different set than the device granted fails instead of silently reusing a
-more privileged session. And `admin` implies a *total* purge: the `mode`
-argument of `depinclearmsg` is not part of the signed `DEPIN-CLEAR` preimage,
-so a purge signature cannot be narrowed after the fact.
+| Method | Device command | Notes |
+| --- | --- | --- |
+| `getDepinSupport()` | `ping` | Checks the capabilities above; returns `{ maxDecryptBytes }` |
+| `depinSessionBegin({ token, poolPubKey, poolRoot, addressType?, ttlMinutes?, ratePerMin? })` | `depin_session_begin` | One physical approval. Caches the session capability key |
+| `getDepinIdentity({ addressType? })` | `get_depin_identity` | Address, public key, genesis and path. Prompts outside a session |
+| `depinPrepareRpc(request)` | `depin_prepare_rpc` | The device builds and signs the request; returns `{ id, params }` |
+| `depinOpenReply(reply)` | `depin_open_reply` | Pass the complete JSON-RPC response; returns `plaintext_b64` |
+| `depinSign({ token, sender, timestamp, messageType, encryptedPayloadHex })` | `depin_sign` | DER signature over the format-3 digest |
+| `depinDecryptPayload({ token, sender, timestamp, messageType, encryptedPayloadHex })` | `depin_decrypt_payload` | Opens a received envelope; `not_for_us` when it is not for this identity or does not authenticate |
+| `depinDecrypt(messageHex)` | `depin_decrypt` | Opens a complete serialized message on the session channel |
+| `depinSessionStatus()` / `depinSessionEnd()` | `depin_session_status` / `depin_session_end` | Require the cached key |
+| `getDepinSessionKey()` / `setDepinSessionKey(key)` | — | Persist the key only in the OS keystore |
+| `depinSignDigest(digestHex)` | `depin_sign_digest` | Signs a transaction sighash with the DePIN key, with a physical confirmation. For the pubkey-reveal spend; not session-gated |
 
-**Why not `depinSignDigest`.** That command signs an arbitrary 32-byte hash —
-possibly a transaction sighash — which is exactly why it is *not* session-gated
-and always asks for a physical confirmation. The adapter never uses it:
-authentication goes through `depinSignAuth`, where the device receives the
-structured fields, rebuilds `DEPIN-REQ|…` / `DEPIN-GET|…` / `DEPIN-CLEAR|…`
-plus the signed-message envelope itself, and validates them against the session
-before signing. `depinSignDigest` stays for what it was meant for, such as the
-pubkey-reveal transaction.
+Binary fields always travel as Base64 and are checked against
+`depin_max_decrypt_bytes` before any USB I/O.
 
-Every signature the device returns is verified on the host before it is used,
-so a device that signs the wrong digest or with another key fails locally
-instead of at the node. Errors are `DepinDeviceIdentityError` with stable
-`code`s (`SESSION_PERMISSION_INSUFFICIENT`, `SESSION_TIME_BUDGET_INSUFFICIENT`,
-`INVALID_DEVICE_SIGNATURE`, `PAYLOAD_TOO_LARGE`…) so a UI can map them to
-concrete actions.
+The device keeps one RPC request in flight: call `depinOpenReply` for the
+reply to the last `depinPrepareRpc` before preparing the next one. The client
+serializes its device calls for that reason.
 
-**Sizing the session.** `identity.maxDecryptBytes` reports what the device can
-decrypt in one go; pick `limit` so a page fits, because a reply the device
-cannot open costs the whole challenge (`next_challenge` travels *inside* it).
-A round costs roughly 4 device operations for an initial read, 2 for a chained
-one, 2 to publish and 4 to purge — size `ratePerMin` accordingly. Before a
-sequence that spans several calls, reserve time explicitly:
+#### Membership
 
-```javascript
-await identity.session.ensure({ minRemainingSeconds: 60 });
-```
-
-> **Firmware requirement.** The adapter needs firmware advertising protocol 2
-> with `depin_identity`, `depin_message`, `depin_auth_sign`,
-> `depin_session_key` and `depin_session_permissions`; it refuses to downgrade.
-> `depin_sign_auth` and session permissions are **not implemented in current
-> firmware yet** — the contract they must satisfy is specified, and exercised
-> by a cryptographically faithful device mock, in this package's tests.
+To send or receive, the DePIN address must hold a token of the pool and its
+public key must be visible on-chain, so the pool and the other members can
+encrypt to it. Fund the DePIN address and spend from it once, signing with
+`depinSignDigest`. Bootstrap works without membership.
 
 ### Provision an unconfigured device (`setup_seed`)
 
@@ -695,10 +684,9 @@ Three of them are spelled like key-5 networks that mean something else:
   (`"xna-legacy"` → `"xna"`, …) and throws a descriptive error for the key-5
   families the device flows do not produce (`xna`/`xna-test`: strict ECDSA,
   `xna-pq`/`xna-pq-test`: strict PQ).
-- The DePIN identity is always Legacy P2PKH (`m/44'/1900'/100'/0/0`, or
-  `m/44'/1'/100'/0/0` on testnet), i.e. neurai-key 5 `xna-legacy` /
-  `xna-legacy-test`; the node's DePIN messaging does not accept witness
-  addresses.
+- The DePIN identity key is `m/44'/1900'/100'/0/0` (`m/44'/1'/100'/0/0` on
+  testnet). Its address is Legacy P2PKH by default, or strict ECDSA witness v3
+  with `addressType: "strict_ecdsa"`.
 
 ## Address types
 
@@ -757,12 +745,14 @@ using JSON messages. Supported commands:
 | `sign_psbt` | Physical button + TX review | 60s |
 | `sign_tx` (PQ) | Physical button + TX review | per-heartbeat (ML-DSA is slow) |
 | `sign_message` | Physical button | 30s |
-| `depin_session_begin` | Physical button (channel token on screen) | 30s |
-| `get_depin_identity` | None (session-gated) | 10s |
-| `depin_sign_digest` | Physical button | 30s |
+| `depin_session_begin` | Physical button (channel, pool root and key on screen) | 30s |
+| `get_depin_identity` | Physical button outside a session; none inside one | 30s |
+| `depin_prepare_rpc` | None (session-gated, rate-limited) | 30s |
+| `depin_open_reply` | None (session-gated, rate-limited) | 30s |
 | `depin_sign` | None (session-gated, rate-limited) | 30s |
-| `depin_decrypt` | None (session-gated, rate-limited) | 30s |
 | `depin_decrypt_payload` | None (session-gated, rate-limited) | 30s |
+| `depin_decrypt` | None (session-gated, rate-limited) | 30s |
+| `depin_sign_digest` | Physical button | 30s |
 | `depin_session_status` | None (session-key gated) | 10s |
 | `depin_session_end` | None (session-key gated) | 10s |
 
@@ -796,16 +786,7 @@ Main class for device interaction.
 | `signPsbt(base64)` | Sign a PSBT (requires confirmation) |
 | `signPsbt(base64, display?)` | Sign a PSBT and optionally send display metadata |
 | `signMessage(message)` | Sign a message to prove address ownership (requires confirmation) |
-| `depinSessionBegin(token, opts?)` | Open a DePIN chat session on a channel token (one approval); enables identity read + auto sign/decrypt |
-| `getDepinIdentity()` | Read the DePIN chat identity (address + pubkey + path); session-gated, no per-call prompt |
-| `depinSign(params)` | Sign a DePIN message on-device (DER over the canonical CDepinMessage); session-gated, rate-limited |
-| `depinDecrypt(depinMessageHex)` | Decrypt a CDepinMessage addressed to this identity → `plaintext_b64`; session-gated. Uses Base64 automatically on firmware 0.5.11+ |
-| `depinDecryptPayload(encryptedPayloadHex)` | Decrypt a bare ECIES `encrypted_payload_hex` (decomposed server item) → `plaintext_b64`; session-gated. Uses Base64 automatically on firmware 0.5.11+ and rejects data above its announced limit |
-| `depinSignAuth(command)` | Sign a protocol-2 authentication preimage (`request`/`get`/`clear`) from STRUCTURED fields: the device rebuilds `DEPIN-REQ|…`/`DEPIN-GET|…`/`DEPIN-CLEAR|…` and validates it against the session. Session-gated, permission-checked |
-| `depinSignDigest(digestHex)` | Sign a tx sighash with the DePIN key (account 100') → `{ signature, pubkey }`; physical confirmation, **not** session-gated, for the pubkey-reveal burn. Never used by the DePIN messaging adapter |
-| `depinSessionStatus()` | Check whether the cached/`setDepinSessionKey` key still names a live session → `{ active, token?, expires_in_s? }` (proto v2) |
-| `getDepinSessionKey()` / `setDepinSessionKey(key)` | Read / restore the per-session capability key (persist it in the OS keystore across restarts) |
-| `depinSessionEnd()` | End the DePIN session (also revoked on lock / disconnect / timeout) |
+| `getDepinSupport()` and the `depin*` methods | DePIN messaging over RPC 6; see [DePIN messaging](#depin-messaging-rpc-6-envelope-format-3) |
 | `signTransaction(opts)` | Build + sign + finalize in one call; auto-routes legacy (PSBT) vs PQ (`sign_tx`) by device mode |
 | `signPqTransaction(opts)` | Spend from a PQ address: build raw tx + sign via `sign_tx` (used internally by `signTransaction` in PQ mode) |
 
@@ -932,6 +913,24 @@ ArduinoJson parser was checked on the host up to MAX_MONEY; this does not replac
 an on-device signing and display check of the firmware installed on your ESP32.
 No global bigint JSON serializer is required.
 
+## Upgrading to 0.9.0
+
+DePIN messaging moves to RPC 6 and format-3 envelopes, with NeuraiHW firmware
+that runs the pool protocol on the device (NeuraiDepinMsg 2.0.0). The previous
+messaging adapter and its device commands are removed, with no compatibility
+layer:
+
+- `createDepinDeviceIdentity`, `DepinDeviceIdentityError`,
+  `derSignatureToRecoverable`, `neuraiSignedMessageDigest`,
+  `NeuraiESP32.depinSignAuth` and the session permissions are gone. Use
+  `createDepinDeviceClient`.
+- `depinSessionBegin` takes an options object and requires the pool pin
+  (`poolPubKey`, `poolRoot`).
+- `depinDecryptPayload` and `depinSign` take the message header and
+  `encryptedPayloadHex`; binary fields always travel as Base64.
+- DePIN methods refuse firmware that does not advertise RPC 6 and format 3
+  (`DepinDeviceError` `UNSUPPORTED_FIRMWARE`).
+
 ## Upgrading to 0.8.2
 
 Previous transactions are read with `@neuraiproject/neurai-create-transaction`
@@ -952,11 +951,7 @@ whose `toString("hex")` is not hex:
 
 - reading the firmware's minimal PSBT refused a valid device answer as "a PSBT
   for a different transaction";
-- the DePIN device identity could not read the `s` value of a device signature
-  (`derSignatureToRecoverable`, message signatures), and failed.
-
-`src/psbt-device.test.ts` and `src/depin-identity.test.ts` run those paths with
-Hermes' `subarray`.
+`src/psbt-device.test.ts` runs that path with Hermes' `subarray`.
 
 ## Upgrading to 0.8.0
 
@@ -1000,10 +995,8 @@ transactions before it can sign such inputs.
 
 ## Upgrading to 0.7.1
 
-0.7.1 requires the published `neurai-depin-msg@3.1.3` for development and
-integration tests. The runtime API is unchanged. The reset testnet guide now
-records the new genesis, and Web Serial tests run on Node 20. Hardware and
-firmware validation is still required before using the adapter on a device.
+The runtime API is unchanged. The reset testnet guide now
+records the new genesis, and Web Serial tests run on Node 20.
 
 ## Upgrading to 0.7.0
 

@@ -20,6 +20,7 @@
 
 import { rawAmountForDevice, type RawAmount, type DecimalAmount } from "./amounts.js";
 import { normalizeSigningDisplay } from "./display.js";
+import { DEPIN_REQUIRED_CAPABILITIES, DepinDeviceError } from "./depin-errors.js";
 import { SerialConnection } from "./serial.js";
 import { Buffer } from "buffer";
 import { assertDeviceCanSignPSBT, buildPSBT, finalizeSignedPSBT } from "./psbt.js";
@@ -40,14 +41,16 @@ import type {
   DeviceState,
   IAddressResponse,
   IBip32PubkeyResponse,
-  IDepinDecryptResponse,
+  DepinAddressType,
+  DepinDeviceRpcRequest,
   IDepinIdentityResponse,
+  IDepinMessageHeader,
+  IDepinPlaintextResponse,
+  IDepinPrepareRpcResponse,
   IDepinSessionResponse,
   IDepinSessionStatusResponse,
-  IDepinSignAuthResponse,
   IDepinSignDigestResponse,
   IDepinSignResponse,
-  DepinSignAuthCommand,
   IDeviceInfo,
   IErrorResponse,
   INeuraiTransport,
@@ -72,11 +75,9 @@ export class NeuraiESP32 {
   private serial: INeuraiTransport;
   private deviceInfo: IDeviceInfo | null = null;
   private pingInfo: IPingResponse | null = null;
-  private depinCapabilityHandshake: Promise<IPingResponse | null> | null = null;
-  // Per-session capability key (proto v2): cached from depinSessionBegin and
-  // auto-attached to every session-scoped command so callers don't thread it.
-  // Persist it across process restarts with get/setDepinSessionKey (store it in
-  // the OS keystore, never plain prefs or logs).
+  // DePIN session capability key: cached from depinSessionBegin and attached to
+  // every session-scoped command. Persist it across restarts with
+  // get/setDepinSessionKey (OS keystore only, never plain prefs or logs).
   private depinSessionKey: string | null = null;
 
   /**
@@ -107,7 +108,6 @@ export class NeuraiESP32 {
   async disconnect(): Promise<void> {
     this.deviceInfo = null;
     this.pingInfo = null;
-    this.depinCapabilityHandshake = null;
     await this.serial.close();
   }
 
@@ -323,42 +323,83 @@ export class NeuraiESP32 {
     return response as ISignMessageResponse;
   }
 
-  // ─── DePIN chat identity (hw-depin-protocol) ───────────────────────────────
-  // The device holds a dedicated DePIN chat identity (BIP44 account 100') so a
-  // wallet can chat over DePIN without ever exposing its mnemonic. All calls
-  // below require the device unlocked (PIN entered on-device) and, except the
-  // session opener, an active session. Feature-detect with `ping().capabilities`
-  // ("depin_identity" for identity+session, "depin_message" for sign/decrypt).
+  // ─── DePIN messaging (RPC 6, envelope format 3) ────────────────────────────
+  // The device holds a dedicated DePIN identity (BIP44 account 100') and runs
+  // the pool protocol itself: it signs RPC 6 requests, verifies the pinned
+  // pool's replies and opens format-3 envelopes. These calls require the device
+  // unlocked and firmware advertising the capabilities checked by
+  // {@link getDepinSupport}. Every call except {@link getDepinIdentity} and
+  // {@link depinSignDigest} also requires a session from
+  // {@link depinSessionBegin}. For the complete flow use
+  // `createDepinDeviceClient`.
 
   /**
-   * Open a DePIN chat session on a channel token. Prompts the owner for ONE
-   * physical approval; while active the device reveals its DePIN identity and
-   * auto-signs/decrypts on that channel without a per-message prompt, bounded by
-   * an idle timeout, a hard cap, and a per-minute rate limit. The session is
-   * revoked on timeout, device lock, or USB disconnect.
-   *
-   * @param token Channel token (soulbound `&…` asset name) to scope the session.
-   * @param options `ttlMinutes` idle window (1–60, default 15); `ratePerMin`
-   *   in-session sign/decrypt cap (default 100).
+   * Check that the firmware implements DePIN RPC 6 with format-3 envelopes and
+   * return its decrypt limit. Uses the cached `ping` reply when available.
+   * Throws {@link DepinDeviceError} `UNSUPPORTED_FIRMWARE` otherwise.
    */
-  async depinSessionBegin(
-    token: string,
-    options?: { ttlMinutes?: number; ratePerMin?: number }
-  ): Promise<IDepinSessionResponse> {
+  async getDepinSupport(): Promise<{ maxDecryptBytes: number }> {
+    const ping = this.pingInfo ?? (await this.ping());
+    const capabilities = ping.capabilities ?? [];
+    const missing = DEPIN_REQUIRED_CAPABILITIES.filter((c) => !capabilities.includes(c));
+    const maxDecryptBytes = ping.depin_max_decrypt_bytes;
+    if (
+      missing.length > 0 ||
+      ping.depin_rpc_version !== 6 ||
+      ping.depin_ecies_format !== 3 ||
+      !Number.isSafeInteger(maxDecryptBytes) ||
+      (maxDecryptBytes as number) <= 0
+    ) {
+      throw new DepinDeviceError(
+        "UNSUPPORTED_FIRMWARE",
+        "This firmware does not implement DePIN RPC 6 with format-3 envelopes" +
+          (missing.length ? ` (missing ${missing.join(", ")})` : "")
+      );
+    }
+    return { maxDecryptBytes: maxDecryptBytes as number };
+  }
+
+  /**
+   * Open a DePIN session on a channel token pinned to one pool. Prompts the
+   * owner for one physical approval showing the token, address family, pool
+   * root and pool key. While active, the device signs and opens DePIN traffic
+   * for that channel without per-message prompts, bounded by an idle timeout,
+   * a hard cap and a per-minute rate limit.
+   */
+  async depinSessionBegin(options: {
+    token: string;
+    /** Compressed pool public key, 66 hex characters, from a trusted channel. */
+    poolPubKey: string;
+    /** Pool root token; `token` must be the root or one of its sections. */
+    poolRoot: string;
+    addressType?: DepinAddressType;
+    /** Idle window in minutes (1–60, default 15). */
+    ttlMinutes?: number;
+    /** In-session operation cap per minute (default 100). */
+    ratePerMin?: number;
+  }): Promise<IDepinSessionResponse> {
+    await this.getDepinSupport();
+    if (!/^(02|03)[0-9a-f]{64}$/.test(options.poolPubKey)) {
+      throw new DepinDeviceError("INVALID_ARGUMENT", "poolPubKey must be a compressed public key in lowercase hex");
+    }
     const command: Record<string, unknown> = {
       action: "depin_session_begin",
-      token,
+      token: options.token,
+      pool_pubkey: options.poolPubKey,
+      pool_root: options.poolRoot,
+      address_type: options.addressType ?? "legacy",
     };
-    if (options?.ttlMinutes !== undefined) command.ttl_minutes = options.ttlMinutes;
-    if (options?.ratePerMin !== undefined) command.rate_per_min = options.ratePerMin;
+    if (options.ttlMinutes !== undefined) command.ttl_minutes = options.ttlMinutes;
+    if (options.ratePerMin !== undefined) command.rate_per_min = options.ratePerMin;
 
-    // Waits on a physical approval (up to ~30 s), like getInfo/getAddress.
+    // Waits on a physical approval (up to ~30 s).
     const response = await this.serial.sendCommand(command, 35000);
     this.assertSuccess(response);
     const session = response as IDepinSessionResponse;
-    // Cache the capability key (proto v2) so it rides subsequent ops; undefined
-    // on proto-v1 firmware, which simply doesn't require it.
-    this.depinSessionKey = session.session_key ?? null;
+    if (typeof session.session_key !== "string" || !/^[0-9a-f]{32}$/.test(session.session_key)) {
+      throw new DepinDeviceError("UNSUPPORTED_FIRMWARE", "The device did not return a session capability key");
+    }
+    this.depinSessionKey = session.session_key;
     return session;
   }
 
@@ -369,51 +410,73 @@ export class NeuraiESP32 {
 
   /**
    * Restore a capability key saved from a previous run (e.g. from the OS
-   * keystore) so a fresh instance can resume a session without re-prompting.
-   * Pair with {@link depinSessionStatus} to confirm it is still valid.
+   * keystore). Pair with {@link depinSessionStatus} to confirm it is valid.
    */
   setDepinSessionKey(key: string | null): void {
     this.depinSessionKey = key;
   }
 
-  /** Session-key field spread into session-scoped commands (empty on proto v1). */
   private depinSessionFields(): Record<string, unknown> {
-    return this.depinSessionKey ? { session_key: this.depinSessionKey } : {};
+    if (!this.depinSessionKey) {
+      throw new DepinDeviceError("SESSION_REQUIRED", "Open a DePIN session with depinSessionBegin first");
+    }
+    return { session_key: this.depinSessionKey };
   }
 
   /**
-   * Read the device's DePIN chat identity (address + compressed pubkey + BIP44
-   * path). Requires an active session; no per-call prompt. This is the fix for
-   * the hardware-wallet DePIN spinner: instead of deriving the identity from a
-   * mnemonic the device doesn't expose, the wallet obtains it from the device.
+   * Read the device's DePIN identity: address, compressed public key, network
+   * genesis and BIP44 path. Inside a session it returns the session's address
+   * without prompting; otherwise the owner approves the reveal on the device.
    */
-  async getDepinIdentity(): Promise<IDepinIdentityResponse> {
-    const response = await this.serial.sendCommand(
-      { action: "get_depin_identity", ...this.depinSessionFields() },
-      10000
-    );
+  async getDepinIdentity(options?: { addressType?: DepinAddressType }): Promise<IDepinIdentityResponse> {
+    const command: Record<string, unknown> = { action: "get_depin_identity" };
+    if (this.depinSessionKey) command.session_key = this.depinSessionKey;
+    else command.address_type = options?.addressType ?? "legacy";
+    const response = await this.serial.sendCommand(command, 35000);
     this.assertSuccess(response);
     return response as IDepinIdentityResponse;
   }
 
   /**
-   * Sign a DePIN chat message on the device. The host performs the recipient
-   * public-key ECIES encryption and passes the resulting fields; the device
-   * assembles the canonical CDepinMessage preimage and returns the DER
-   * signature. `sender` MUST equal the device's DePIN address and `token` the
-   * active session channel (the device rejects otherwise). Requires an active
-   * session and the `depin_message` capability.
-   *
-   * @param params.messageType 1 = direct (DATA), 2 = group (BROADCAST).
-   * @param params.encryptedPayload Hex ECIES payload built host-side.
+   * Ask the device to build and sign an RPC 6 request. Send the returned
+   * `params` to the node as JSON-RPC with the returned `id`, then pass the
+   * complete JSON-RPC response to {@link depinOpenReply}. The device keeps one
+   * request in flight.
    */
-  async depinSign(params: {
-    token: string;
-    sender: string;
-    timestamp: number;
-    messageType: number;
-    encryptedPayload: string;
-  }): Promise<IDepinSignResponse> {
+  async depinPrepareRpc(request: DepinDeviceRpcRequest): Promise<IDepinPrepareRpcResponse> {
+    const response = await this.serial.sendCommand(
+      { action: "depin_prepare_rpc", request, ...this.depinSessionFields() },
+      35000
+    );
+    this.assertSuccess(response);
+    const prepared = response as IDepinPrepareRpcResponse;
+    if (!/^[0-9a-f]{64}$/.test(prepared.id) || !Array.isArray(prepared.params)) {
+      throw new DepinDeviceError("DEVICE_PROTOCOL", "The device returned a malformed prepared request");
+    }
+    return prepared;
+  }
+
+  /**
+   * Verify and open the node's JSON-RPC response to the request prepared last.
+   * The device checks the id, the pinned pool signature and the request hash
+   * before returning the body.
+   */
+  async depinOpenReply(reply: unknown): Promise<IDepinPlaintextResponse> {
+    const response = await this.serial.sendCommand(
+      { action: "depin_open_reply", reply, ...this.depinSessionFields() },
+      35000
+    );
+    this.assertSuccess(response);
+    return response as IDepinPlaintextResponse;
+  }
+
+  /**
+   * Sign a format-3 DePIN message. The host encrypts the content for the
+   * recipients; the device rebuilds the digest, which binds its network genesis
+   * and these header fields, and signs it. `sender` must be the session address
+   * and `token` the session channel.
+   */
+  async depinSign(params: IDepinMessageHeader & { encryptedPayloadHex: string }): Promise<IDepinSignResponse> {
     const response = await this.serial.sendCommand(
       {
         action: "depin_sign",
@@ -421,7 +484,7 @@ export class NeuraiESP32 {
         sender: params.sender,
         timestamp: params.timestamp,
         message_type: params.messageType,
-        encrypted_payload: params.encryptedPayload,
+        encrypted_payload_b64: await this.depinBinaryField(params.encryptedPayloadHex),
         ...this.depinSessionFields(),
       },
       35000
@@ -431,130 +494,70 @@ export class NeuraiESP32 {
   }
 
   /**
-   * Decrypt a full serialized CDepinMessage addressed to this device, returning
-   * the plaintext base64-encoded. GCM-authenticated; the sender's signature is
-   * verified host-side (it needs the sender's on-chain pubkey). Returns a
-   * `not_for_us` device error if this identity is not among the recipients.
-   * Requires an active session and the `depin_message` capability.
-   *
-   * The library negotiates `depin_bulk_decrypt_b64` on first use. On firmware
-   * that advertises it, valid hex input is sent as Base64 to avoid hex's 2x
-   * expansion; older firmware continues to receive the legacy hex field.
-   *
-   * @param depinMessageHex Hex of the complete serialized CDepinMessage.
+   * Open the format-3 envelope of a received message. The header fields must
+   * be the ones the sender signed; the device derives the envelope context from
+   * them. Fails with `not_for_us` when this identity is not a recipient or the
+   * envelope does not authenticate.
    */
-  async depinDecrypt(depinMessageHex: string): Promise<IDepinDecryptResponse> {
-    const response = await this.serial.sendCommand(
-      {
-        action: "depin_decrypt",
-        ...(await this.depinDecryptWirePayload(
-          "depin_message",
-          "depin_message_b64",
-          depinMessageHex
-        )),
-        ...this.depinSessionFields(),
-      },
-      35000
-    );
-    this.assertSuccess(response);
-    return response as IDepinDecryptResponse;
-  }
-
-  /**
-   * Decrypt a BARE ECIES payload — the `encrypted_payload_hex` a DePIN server
-   * returns per message (and the format of privacy-wrapped `{ encrypted }`
-   * server responses) — without the surrounding CDepinMessage framing. Use this
-   * when you have the decomposed server item rather than a full serialized
-   * message (the common case for a chat client). Returns the plaintext
-   * base64-encoded, or a `not_for_us` device error if not a recipient.
-   * Requires an active session and the `depin_message` capability.
-   * On firmware supporting `depin_bulk_decrypt_b64`, valid hex input is sent
-   * in Base64 and checked against `depin_max_decrypt_bytes` before USB I/O.
-   */
-  async depinDecryptPayload(encryptedPayloadHex: string): Promise<IDepinDecryptResponse> {
+  async depinDecryptPayload(
+    params: IDepinMessageHeader & { encryptedPayloadHex: string }
+  ): Promise<IDepinPlaintextResponse> {
     const response = await this.serial.sendCommand(
       {
         action: "depin_decrypt_payload",
-        ...(await this.depinDecryptWirePayload(
-          "encrypted_payload",
-          "encrypted_payload_b64",
-          encryptedPayloadHex
-        )),
+        token: params.token,
+        sender: params.sender,
+        timestamp: params.timestamp,
+        message_type: params.messageType,
+        encrypted_payload_b64: await this.depinBinaryField(params.encryptedPayloadHex),
         ...this.depinSessionFields(),
       },
       35000
     );
     this.assertSuccess(response);
-    return response as IDepinDecryptResponse;
+    return response as IDepinPlaintextResponse;
   }
 
   /**
-   * Return the safest encoding the connected firmware has explicitly
-   * advertised. The one-time, confirmation-free ping keeps the public DePIN
-   * API backwards compatible: old firmware still gets its original hex field.
+   * Open a complete serialized DePIN message addressed to this identity on the
+   * session channel. The sender signature must be verified host-side.
    */
-  private async getDepinBulkCapability(): Promise<IPingResponse | null> {
-    if (this.pingInfo) return this.pingInfo;
-    if (!this.depinCapabilityHandshake) {
-      this.depinCapabilityHandshake = this.ping().catch(() => null);
-    }
-    return this.depinCapabilityHandshake;
+  async depinDecrypt(messageHex: string): Promise<IDepinPlaintextResponse> {
+    const response = await this.serial.sendCommand(
+      {
+        action: "depin_decrypt",
+        depin_message_b64: await this.depinBinaryField(messageHex),
+        ...this.depinSessionFields(),
+      },
+      35000
+    );
+    this.assertSuccess(response);
+    return response as IDepinPlaintextResponse;
   }
 
-  /**
-   * Build the decrypt field for the negotiated firmware. Invalid hex is left
-   * untouched so existing callers receive the firmware's normal validation
-   * error instead of a new client-side parsing error.
-   */
-  private async depinDecryptWirePayload(
-    hexField: string,
-    base64Field: string,
-    hexPayload: string
-  ): Promise<Record<string, string>> {
-    const capability = await this.getDepinBulkCapability();
-    const maxBytes = capability?.depin_max_decrypt_bytes;
-    const supportsBase64 =
-      capability?.capabilities?.includes("depin_bulk_decrypt_b64") === true &&
-      Number.isSafeInteger(maxBytes) &&
-      (maxBytes as number) > 0;
-
-    // Preserve the legacy firmware validation path for malformed hex.
-    if (!/^[0-9a-fA-F]*$/.test(hexPayload) || hexPayload.length % 2 !== 0) {
-      return { [hexField]: hexPayload };
+  /** Encode binary input as Base64 after checking the device's size limit. */
+  private async depinBinaryField(hex: string): Promise<string> {
+    const { maxDecryptBytes } = await this.getDepinSupport();
+    if (typeof hex !== "string" || hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/.test(hex)) {
+      throw new DepinDeviceError("INVALID_ARGUMENT", "DePIN binary input must be non-empty lowercase hex");
     }
-
-    const bytes = Buffer.from(hexPayload, "hex");
-    if (supportsBase64) {
-      if (bytes.length > (maxBytes as number)) {
-        throw new RangeError(
-          `DePIN decrypt payload is ${bytes.length} bytes; this device accepts at most ${maxBytes} bytes. Paginate the response before decrypting it.`
-        );
-      }
-      return { [base64Field]: bytes.toString("base64") };
-    }
-
-    // A 48 KiB serial line leaves roughly 24 KiB for hex before JSON framing.
-    // Do not send a known-unsafe legacy request that could destabilize a device.
-    const legacyMaxBytes = 24 * 1024 - 256;
-    if (bytes.length > legacyMaxBytes) {
-      throw new RangeError(
-        `DePIN decrypt payload is ${bytes.length} bytes and exceeds the ${legacyMaxBytes}-byte legacy hex transport limit. Update the firmware or paginate the response.`
+    if (hex.length / 2 > maxDecryptBytes) {
+      throw new DepinDeviceError(
+        "INVALID_ARGUMENT",
+        `DePIN input is ${hex.length / 2} bytes; this device accepts at most ${maxDecryptBytes}`
       );
     }
-    return { [hexField]: hexPayload };
+    return Buffer.from(hex, "hex").toString("base64");
   }
 
   /**
    * Sign a 32-byte digest with the DePIN key (account 100'). The device ALWAYS
-   * asks for an explicit physical confirmation — this signature can move the
+   * asks for an explicit physical confirmation: this signature can move the
    * DePIN address's XNA. Used to spend from the DePIN address, notably the
-   * pubkey-reveal burn that publishes the account-100 pubkey on-chain (so other
-   * chat members can encrypt group messages to this identity). The host builds
-   * the transaction, computes each input's legacy sighash, calls this per input,
-   * and assembles the P2PKH scriptSig from `signature` (append the sighash-type
-   * byte) + `pubkey`. Requires the device unlocked; not session-gated.
-   *
-   * @param digestHex 32-byte digest (the tx sighash), hex.
+   * pubkey-reveal transaction that lets other members encrypt to this identity.
+   * The host builds the transaction, computes each input's legacy sighash and
+   * assembles the P2PKH scriptSig from `signature` (append the sighash-type
+   * byte) and `pubkey`. Not session-gated.
    */
   async depinSignDigest(digestHex: string): Promise<IDepinSignDigestResponse> {
     const response = await this.serial.sendCommand(
@@ -566,47 +569,13 @@ export class NeuraiESP32 {
   }
 
   /**
-   * Sign a protocol-2 AUTHENTICATION preimage with the DePIN key, under the
-   * active session. The device is given the STRUCTURED fields, never a free
-   * digest: it rebuilds `DEPIN-REQ|…`, `DEPIN-GET|…` or `DEPIN-CLEAR|…` and the
-   * Neurai signed-message envelope itself, checks them against the session's
-   * token and permissions, and only then signs. That is what makes this safe to
-   * automate, unlike {@link depinSignDigest}, which accepts an arbitrary hash
-   * (possibly a transaction sighash) and therefore always asks for a physical
-   * confirmation and is NOT session-gated.
-   *
-   * The reply carries a DER signature; the recoverable 65-byte form the
-   * protocol needs is derived and verified host-side (see
-   * `createDepinDeviceIdentity`).
-   *
-   * Requires firmware advertising `depin_auth_sign` (see {@link ping}).
-   */
-  async depinSignAuth(
-    command: DepinSignAuthCommand
-  ): Promise<IDepinSignAuthResponse> {
-    const response = await this.serial.sendCommand(
-      {
-        action: "depin_sign_auth",
-        ...command,
-        ...this.depinSessionFields(),
-      },
-      35000
-    );
-    this.assertSuccess(response);
-    return response as IDepinSignAuthResponse;
-  }
-
-  /**
-   * End the current DePIN session: auto-sign/decrypt stops and the identity is
-   * no longer revealed until a new {@link depinSessionBegin} approval. Safe to
-   * call with no active session. On proto-v2 firmware only the holder of the
-   * capability key can end the session; this attaches the cached key and only
-   * forgets it locally after the device confirms revocation. On failure the key
-   * is retained so the caller can retry instead of orphaning a live session.
+   * End the current DePIN session. Only the holder of the capability key can
+   * end it; the key is forgotten locally after the device confirms.
    */
   async depinSessionEnd(): Promise<void> {
+    if (!this.depinSessionKey) return;
     const response = await this.serial.sendCommand(
-      { action: "depin_session_end", ...this.depinSessionFields() },
+      { action: "depin_session_end", session_key: this.depinSessionKey },
       10000
     );
     this.assertSuccess(response);
@@ -614,16 +583,12 @@ export class NeuraiESP32 {
   }
 
   /**
-   * Ask the device whether the cached (or {@link setDepinSessionKey}-restored)
-   * capability key still names a live session — proto v2, gated by
-   * `depin_session_key`. Lets a host that persisted its key skip re-prompting
-   * the user after a restart while the device is still in DePIN mode. Without a
-   * valid key the device replies `{ active: false }` and reveals nothing, so it
-   * is not an information leak. Clears the cached key when the session is gone.
+   * Ask whether the cached (or restored) capability key still names a live
+   * session. Clears the cached key when the session is gone.
    */
   async depinSessionStatus(): Promise<IDepinSessionStatusResponse> {
     const response = await this.serial.sendCommand(
-      { action: "depin_session_status", ...this.depinSessionFields() },
+      { action: "depin_session_status", session_key: this.depinSessionKey ?? "" },
       10000
     );
     this.assertSuccess(response);

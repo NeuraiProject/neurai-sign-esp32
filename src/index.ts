@@ -7,20 +7,19 @@
 
 // Main class
 export { NeuraiESP32 } from "./NeuraiESP32.js";
-export {
-  createDepinDeviceIdentity,
-  DepinDeviceIdentityError,
-  derSignatureToRecoverable,
-  neuraiSignedMessageDigest,
-} from "./depin-identity.js";
+export { createDepinDeviceClient } from "./depin-client.js";
 export type {
-  DepinAdapterNetwork,
-  DepinAuthSigningContext,
-  DepinDeviceIdentityErrorCode,
-  DepinMessageSigningContext,
-  IDepinDeviceIdentity,
-  IDepinIdentityAdapterOptions,
-} from "./depin-identity.js";
+  DepinDeviceClient,
+  DepinDeviceClientOptions,
+  DepinJsonRpcRequest,
+  DepinJsonRpcTransport,
+  DepinReceivedMessage,
+  DepinReceivePage,
+  DepinSdk,
+  DepinSendResult,
+} from "./depin-client.js";
+export { DepinDeviceError, DEPIN_REQUIRED_CAPABILITIES } from "./depin-errors.js";
+export type { DepinDeviceErrorCode } from "./depin-errors.js";
 
 // PSBT utilities
 export {
@@ -142,14 +141,16 @@ export type {
   ISignPsbtResponse,
   ISignTxResponse,
   ISignMessageResponse,
-  DepinSessionPermission,
-  DepinSignAuthCommand,
+  DepinAddressType,
+  DepinDeviceRpcRequest,
+  IDepinMessageHeader,
+  IDepinPlaintextResponse,
+  IDepinPrepareRpcResponse,
+  IDepinSequenceCursor,
   IDepinSessionResponse,
   IDepinSessionStatusResponse,
   IDepinIdentityResponse,
-  IDepinSignAuthResponse,
   IDepinSignResponse,
-  IDepinDecryptResponse,
   IDepinSignDigestResponse,
   IErrorResponse,
   ISerialOptions,

@@ -131,17 +131,16 @@ export interface IPingResponse {
    */
   protocol_version?: number;
   /**
-   * Capability tags the firmware advertises, e.g. `"depin_identity"` (identity +
-   * session) and `"depin_message"` (on-device `depin_sign`/`depin_decrypt`).
-   * Absent on firmware predating capability negotiation.
+   * Capability tags the firmware advertises. DePIN messaging requires
+   * `depin_identity`, `depin_session_key`, `depin_rpc_v6`, `depin_message_v3`
+   * and `depin_bulk_decrypt_b64`.
    */
   capabilities?: string[];
-  /**
-   * Maximum decoded byte length accepted by the firmware for a DePIN decrypt
-   * request. Present together with the `depin_bulk_decrypt_b64` capability.
-   * The library uses it before serializing a large payload, so an oversize
-   * request is rejected locally instead of risking an ESP32 reset.
-   */
+  /** DePIN RPC protocol the firmware implements (6). */
+  depin_rpc_version?: number;
+  /** DePIN ECIES envelope format the firmware implements (3). */
+  depin_ecies_format?: number;
+  /** Maximum decoded bytes accepted by a DePIN decrypt or sign request. */
   depin_max_decrypt_bytes?: number;
 }
 
@@ -289,139 +288,119 @@ export interface ISetupSeedResponse {
  */
 export type DeviceState = "ready" | "locked" | "unconfigured";
 
-// ─── DePIN chat identity (hw-depin-protocol) ─────────────────────────────────
-// Hardware-wallet DePIN messaging: the device holds a dedicated chat identity
-// (BIP44 account 100') and can sign/decrypt DePIN messages so the mnemonic never
-// leaves the chip. All of these are gated behind a session opened by
-// {@link IDepinSessionResponse}; the `depin_message` capability (see
-// {@link IPingResponse.capabilities}) gates the sign/decrypt pair.
+// ─── DePIN messaging (RPC 6, envelope format 3) ──────────────────────────────
+// The device holds a dedicated DePIN identity (BIP44 account 100'). Firmware
+// advertising `depin_rpc_v6` and `depin_message_v3` runs the pool protocol
+// itself: it signs RPC 6 requests, verifies the pinned pool's signed replies
+// and opens format-3 envelopes. The host only transports JSON-RPC and performs
+// public-key encryption. Every operation except identity reveal and
+// `depin_sign_digest` requires a session opened by `depin_session_begin`.
+
+/** Address family the DePIN identity uses. */
+export type DepinAddressType = "legacy" | "strict_ecdsa";
 
 export interface IDepinSessionResponse {
   status: string;
   session: boolean;
-  /** Channel token the session is scoped to (soulbound `&…` asset name). */
+  /** Channel token the session is scoped to. */
   token: string;
   /**
-   * Per-session capability key (proto v2, hex), returned ONCE. Every
-   * session-scoped op must echo it back; the library caches and attaches it
-   * automatically. Absent on proto-v1 firmware. Treat as a secret: store in the
-   * OS keystore, never in plain prefs or logs.
+   * Per-session capability key (hex), returned once. Every session-scoped
+   * operation must echo it back; the library caches and attaches it. Treat it
+   * as a secret: store it in the OS keystore, never in plain prefs or logs.
    */
-  session_key?: string;
-  /** Idle expiry in seconds: the session ends after this long without activity. */
+  session_key: string;
+  /** Idle expiry in seconds. */
   expires_in_s: number;
   /** Hard cap in seconds regardless of activity. */
   max_session_s: number;
-  /** In-session sign/decrypt rate cap, operations per minute. */
+  /** In-session operation cap per minute. */
   rate_per_min: number;
   protocol_version: number;
 }
 
-/**
- * Session permissions (proto v2). Independent capabilities, because a read
- * session must not be able to publish in the owner's name or purge the pool:
- * `receive` covers DEPIN-REQ(receive)/DEPIN-GET, `publish` covers
- * `depin_sign`, and `admin` covers DEPIN-REQ(admin)/DEPIN-CLEAR. Decryption is
- * inherent to any live session. An omitted list grants only `["receive"]`.
- */
-export type DepinSessionPermission = "receive" | "publish" | "admin";
-
-/** Reply to `depin_session_status` (proto v2). */
+/** Reply to `depin_session_status`. */
 export type IDepinSessionStatusResponse =
-  | {
-      status: string;
-      /** No live session exists, or the supplied capability key did not match. */
-      active: false;
-      token?: never;
-      expires_in_s?: never;
-      permissions?: never;
-    }
-  | {
-      status: string;
-      /** A live session exists and the supplied capability key matched. */
-      active: true;
-      token: string;
-      /** Seconds until expiry (minimum of idle and hard-cap deadlines). */
-      expires_in_s: number;
-      /** Canonical permissions granted to the live session. */
-      permissions: DepinSessionPermission[];
-    };
-
-/**
- * Structured protocol-2 authentication request. The device is NEVER given a
- * free hash: it receives these fields, rebuilds `DEPIN-REQ|…`, `DEPIN-GET|…`
- * or `DEPIN-CLEAR|…` plus the Neurai signed-message envelope, validates them
- * against the session (token/scope by exact equality, permissions, TTL, rate)
- * and only then signs. See {@link NeuraiESP32.depinSignAuth}.
- */
-export type DepinSignAuthCommand =
-  | {
-      operation: "request";
-      /** `receive` needs the `receive` permission; `admin` needs `admin`. */
-      type: "receive" | "admin";
-      token: string;
-      address: string;
-      /** Client clock in MILLISECONDS; the node accepts ±60 s. */
-      timestamp_ms: number;
-    }
-  | {
-      operation: "get";
-      token: string;
-      address: string;
-      /** 64 lowercase hex characters. */
-      challenge: string;
-    }
-  | {
-      operation: "clear";
-      /** RESOLVED scope: the pool root when the caller meant the whole pool. */
-      scope: string;
-      address: string;
-      challenge: string;
-    };
-
-export interface IDepinSignAuthResponse {
-  status: string;
-  /** DER signature over the rebuilt signed-message digest, hex. */
-  signature: string;
-  /** Compressed secp256k1 DePIN public key (33 bytes), hex. */
-  pubkey: string;
-  /** Total sign+decrypt operations performed in this session. */
-  op_count: number;
-}
+  | { status: string; active: false; token?: never; expires_in_s?: never }
+  | { status: string; active: true; token: string; expires_in_s: number };
 
 export interface IDepinIdentityResponse {
   status: string;
-  /**
-   * DePIN chat address (dedicated BIP44 account 100'). Always Legacy P2PKH:
-   * the node's DePIN messaging does not accept witness addresses (neurai-key 5
-   * network "xna-legacy" / "xna-legacy-test").
-   */
+  /** DePIN address of the requested family (Legacy P2PKH or strict ECDSA v3). */
   address: string;
+  /** Genesis hash of the device network, display order, lowercase hex. */
+  genesis: string;
   /** Compressed secp256k1 public key (33 bytes), hex. */
   pubkey: string;
   /** BIP44 derivation path of the DePIN identity key. */
   path: string;
-  /**
-   * Network tag: `"xna"` (mainnet) or `"xna-test"` (testnet), in this
-   * package's naming (Legacy P2PKH; neurai-key 5 `"xna-legacy"` /
-   * `"xna-legacy-test"`).
-   */
+  /** `"xna"` (mainnet) or `"xna-test"` (testnet). */
   network: string;
   protocol_version: number;
 }
 
-export interface IDepinSignResponse {
+/**
+ * Input for `depin_prepare_rpc`. The device generates the request id, binds the
+ * authenticated pool context and signs. `depinsubmitmsg` carries a message
+ * already signed by this device; the device verifies it and wraps it for the
+ * pinned pool key.
+ */
+export type DepinDeviceRpcRequest =
+  | { method: "depingetmsginfo"; timestamp_ms: number }
+  | { method: "depinchallenge"; timestamp_ms: number }
+  | { method: "depingetancestorrecipients"; timestamp_ms: number; limit: number }
+  | {
+      method: "depinreceiveseq";
+      timestamp_ms: number;
+      challenge: string;
+      limit: number;
+      from_timestamp: number;
+      cursor?: IDepinSequenceCursor;
+    }
+  | { method: "depinsubmitmsg"; timestamp_ms: number; message_hex: string };
+
+/** Cursor of a `depinreceiveseq` stream, exactly as the pool returned it. */
+export interface IDepinSequenceCursor {
+  version: number;
+  stream_id: string;
+  after_seq: number;
+  scope: string;
+  address: string;
+  from_timestamp: number;
+}
+
+export interface IDepinPrepareRpcResponse {
   status: string;
-  /** DER signature over the canonical CDepinMessage preimage, hex. */
-  signature: string;
-  /** Total sign+decrypt operations performed in this session. */
+  /** JSON-RPC id the host must use for this call; the reply must echo it. */
+  id: string;
+  /** Signed JSON-RPC params array for the method. */
+  params: unknown[];
+}
+
+/** Device reply carrying decrypted bytes (opened pool reply or message). */
+export interface IDepinPlaintextResponse {
+  status: string;
+  /** Base64-encoded plaintext. */
+  plaintext_b64: string;
+  /** Total session operations performed so far. */
   op_count: number;
 }
 
-export interface IDepinDecryptResponse {
+/** Header fields that bind a format-3 message envelope. */
+export interface IDepinMessageHeader {
+  token: string;
+  /** Sender address exactly as serialized in the message. */
+  sender: string;
+  /** Unix seconds. */
+  timestamp: number;
+  /** 1 = private, 2 = group. */
+  messageType: number;
+}
+
+export interface IDepinSignResponse {
   status: string;
-  /** Base64-encoded decrypted plaintext (the Matrix payload). */
-  plaintext_b64: string;
+  /** DER signature over the format-3 message digest, hex. */
+  signature: string;
   op_count: number;
 }
 
@@ -455,8 +434,9 @@ export type DeviceResponse =
   | IDepinSessionResponse
   | IDepinSessionStatusResponse
   | IDepinIdentityResponse
+  | IDepinPrepareRpcResponse
+  | IDepinPlaintextResponse
   | IDepinSignResponse
-  | IDepinDecryptResponse
   | IDepinSignDigestResponse
   | IErrorResponse
   | IProcessingResponse;

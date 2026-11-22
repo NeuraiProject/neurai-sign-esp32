@@ -1,10 +1,6 @@
 import { NeuraiESP32 } from "./NeuraiESP32.js";
-import {
-  createDepinDeviceIdentity,
-  DepinDeviceIdentityError,
-  derSignatureToRecoverable,
-  neuraiSignedMessageDigest,
-} from "./depin-identity.js";
+import { createDepinDeviceClient } from "./depin-client.js";
+import { DepinDeviceError } from "./depin-errors.js";
 import { buildAssetTransferDisplayMetadata } from "./display.js";
 import {
   AUTHSCRIPT_FAMILIES,
@@ -56,10 +52,8 @@ import { SerialConnection } from "./serial.js";
 
 const api = {
   NeuraiESP32,
-  createDepinDeviceIdentity,
-  DepinDeviceIdentityError,
-  derSignatureToRecoverable,
-  neuraiSignedMessageDigest,
+  createDepinDeviceClient,
+  DepinDeviceError,
   SerialConnection,
   assertDeviceCanSignPSBT,
   buildPSBT,

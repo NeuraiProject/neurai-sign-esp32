@@ -2,7 +2,9 @@
 // `npm run test:types` against the built package (dist/index.d.ts) the way an
 // ESM application imports it, with skipLibCheck: false.
 import {
-  createDepinDeviceIdentity,
+  createDepinDeviceClient,
+  type DepinDeviceClient,
+  type DepinSdk,
   decodeAddress,
   fromNeuraiKeyNetwork,
   NeuraiESP32,
@@ -15,4 +17,5 @@ export const output: ITxOutput = { address: "tnq1r…", value: raw };
 export const decode = decodeAddress;
 export const network = fromNeuraiKeyNetwork;
 export const Device: typeof NeuraiESP32 = NeuraiESP32;
-export const identity = createDepinDeviceIdentity;
+export const client: (options: Parameters<typeof createDepinDeviceClient>[0]) => Promise<DepinDeviceClient> = createDepinDeviceClient;
+export type Sdk = DepinSdk;

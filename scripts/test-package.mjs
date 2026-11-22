@@ -46,8 +46,8 @@ try {
     import * as reactNative from "@neuraiproject/neurai-sign-esp32/react-native";
     const cjs = createRequire(import.meta.url)("@neuraiproject/neurai-sign-esp32");
     for (const surface of [esm, cjs, browser, reactNative]) {
-      if (typeof surface.createDepinDeviceIdentity !== "function") throw new Error("adapter export missing");
-      if (typeof surface.DepinDeviceIdentityError !== "function") throw new Error("error export missing");
+      if (typeof surface.createDepinDeviceClient !== "function") throw new Error("DePIN client export missing");
+      if (typeof surface.DepinDeviceError !== "function") throw new Error("error export missing");
     }
   `], { cwd: temporaryRoot, stdio: "pipe" });
 
@@ -67,28 +67,28 @@ try {
   };
   context.globalThis = context;
   vm.runInNewContext(globalCode, context);
-  if (typeof context.NeuraiSignESP32?.createDepinDeviceIdentity !== "function") {
-    throw new Error("IIFE adapter export missing");
+  if (typeof context.NeuraiSignESP32?.createDepinDeviceClient !== "function") {
+    throw new Error("IIFE DePIN client export missing");
   }
 
   writeFileSync(join(temporaryRoot, "consumer.ts"), `
     import {
-      createDepinDeviceIdentity,
+      createDepinDeviceClient,
       type RawAmount,
       type ITxOutput,
       type IPQSighashOptions,
-      type DepinSessionPermission,
-      type IDepinSignAuthResponse,
+      type DepinDeviceRpcRequest,
+      type IDepinPrepareRpcResponse,
       type IDepinSessionStatusResponse,
     } from "@neuraiproject/neurai-sign-esp32";
     const raw: RawAmount = 10000000000000001n;
     const output: ITxOutput = { address: 'fixture', value: raw };
     const sighash: IPQSighashOptions = { tx: '', inputIndex: 0, amount: '10000000000000001' };
     void output; void sighash;
-    const permission: DepinSessionPermission = "receive";
-    const response = null as unknown as IDepinSignAuthResponse;
+    const request: DepinDeviceRpcRequest = { method: "depinchallenge", timestamp_ms: 1 };
+    const response = null as unknown as IDepinPrepareRpcResponse;
     const status = null as unknown as IDepinSessionStatusResponse;
-    void createDepinDeviceIdentity; void permission; void response; void status;
+    void createDepinDeviceClient; void request; void response; void status;
   `);
   writeFileSync(join(temporaryRoot, "tsconfig.json"), JSON.stringify({
     compilerOptions: {
