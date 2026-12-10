@@ -230,7 +230,7 @@ The device holds a dedicated DePIN identity on BIP44 account `100'`
 pool protocol itself. It signs every RPC 6 request, verifies the pinned pool's
 signed replies and opens format-3 envelopes with its DePIN key. The host
 transports JSON-RPC and performs public-key work with
-[`@neuraiproject/neurai-depin-msg`](https://www.npmjs.com/package/@neuraiproject/neurai-depin-msg) 5:
+[`@neuraiproject/neurai-depin-msg`](https://www.npmjs.com/package/@neuraiproject/neurai-depin-msg) 5 or 6:
 recipient checks, content encryption and sender-signature verification. The
 private key never leaves the chip.
 
@@ -239,6 +239,15 @@ It requires NeuraiHW firmware built with NeuraiDepinMsg 2.0.0 that advertises
 `depin_ecies_format: 3` and `depin_rpc_version: 6` in `ping`. Anything else is
 refused with `DepinDeviceError` code `UNSUPPORTED_FIRMWARE` before a DePIN
 command is sent.
+
+Only pools in the **classic mode** (`-depinmode=classic`, the node default)
+work with the device. A pool in the **PQ mode** (`-depinmode=pq`: RPC 7,
+envelope format 4, ML-KEM-768 reception keys) answers RPC 6 with
+`unsupported_protocol`; the client stops with `DepinDeviceError` code
+`UNSUPPORTED_POOL_MODE` and never switches protocol on that unsigned answer.
+The PQ mode needs firmware that derives and registers an ML-KEM-768 key
+(`NKEM`), seals requests and verifies the pool's ML-DSA-44 signature; current
+NeuraiHW firmware does not.
 
 ```ts
 import * as sdk from "@neuraiproject/neurai-depin-msg";
@@ -912,6 +921,23 @@ those strings. The reviewed firmware reads `amount` using ArduinoJson
 ArduinoJson parser was checked on the host up to MAX_MONEY; this does not replace
 an on-device signing and display check of the firmware installed on your ESP32.
 No global bigint JSON serializer is required.
+
+## Upgrading to 0.10.0
+
+Follows Neurai DePIN-Test `e155e4b` (2026-12-07), which adds the DePIN PQ mode
+(`doc/depin-pq-mode.md`). Classic-mode messaging is unchanged.
+
+- `@neuraiproject/neurai-depin-msg` 6 is accepted as well as 5 (peer
+  `^5.0.0 || ^6.0.0`). The client only uses its classic-mode functions, which
+  6.0.0 keeps as in 5.0.0.
+- New `DepinDeviceError` code `UNSUPPORTED_POOL_MODE`: the pool runs the PQ
+  mode, which the device cannot use. Before, the same answer surfaced as
+  `POOL_ERROR`. Code that switches on `error.code` and treats `POOL_ERROR` as
+  the catch-all for pool failures should handle the new code too.
+- Transactions: nothing changes. NIP-028 counts sigops and script work in the
+  virtual size, but for the inputs this library signs (P2PKH, strict ECDSA v3,
+  AuthScript v1 with ML-DSA-44) the weight is always the larger term, so the
+  size estimate keeps its meaning.
 
 ## Upgrading to 0.9.2
 

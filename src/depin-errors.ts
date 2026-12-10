@@ -10,6 +10,11 @@ export const DEPIN_REQUIRED_CAPABILITIES = [
 export type DepinDeviceErrorCode =
   /** The firmware does not implement DePIN RPC 6 with format-3 envelopes. */
   | "UNSUPPORTED_FIRMWARE"
+  /**
+   * The pool runs another mode: a PQ pool (RPC 7, envelope format 4) answers
+   * RPC 6 with `unsupported_protocol`. NeuraiHW firmware speaks RPC 6 only.
+   */
+  | "UNSUPPORTED_POOL_MODE"
   /** No session capability key is cached; call depinSessionBegin first. */
   | "SESSION_REQUIRED"
   /** The caller passed an invalid value. */

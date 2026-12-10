@@ -84,6 +84,8 @@ async function world() {
           maxmessagesize: 1024, network: GENESIS, instance_id: served.instance_id,
           membership_revision: served.membership_revision, membership_height: 100,
           membership_blockhash: served.membership_blockhash, accepted_protocols: [6], ecies_formats: [3],
+          // Fields of the descriptor since the node added the PQ mode (doc/depin-pq-mode.md §6.1).
+          mode: "classic", max_signature_bytes: 80,
         };
         break;
       case "depinchallenge":
@@ -341,7 +343,43 @@ describe("createDepinDeviceClient", () => {
     await expect(client.receive()).rejects.toMatchObject({ code: "POOL_ERROR" });
   });
 
-  it("requires SDK 5", async () => {
+  // What Neurai Core answers to an RPC 6 request when the pool runs the PQ mode.
+  const PQ_POOL_ERROR = {
+    code: -8,
+    message: "DePIN unsupported_protocol: this pool serves protocol 7 (pq mode)",
+    data: { depin_error: "unsupported_protocol", expected_protocol: 7, mode: "pq" },
+  };
+
+  it("stops at a PQ-mode pool without following its hint", async () => {
+    const w = await world();
+    const calls: DepinJsonRpcRequest[] = [];
+    w.rpc = async (call) => {
+      calls.push(call);
+      return { result: null, error: PQ_POOL_ERROR, id: call.id };
+    };
+    const error = await connect(w).catch((e) => e);
+    expect(error).toMatchObject({ code: "UNSUPPORTED_POOL_MODE" });
+    expect(error.message).toContain("protocol 7 (pq mode)");
+    // One RPC 6 bootstrap, no retry with protocol 7, and the unsigned answer never reaches the device.
+    expect(calls).toHaveLength(1);
+    expect((calls[0].params[0] as { protocol: number }).protocol).toBe(6);
+    expect(w.commands.some((c) => c.action === "depin_open_reply")).toBe(false);
+    expect(w.commands.at(-1)?.action).toBe("depin_session_end");
+  });
+
+  it("recognises a PQ-mode pool behind the proxy", async () => {
+    const w = await world();
+    w.rpc = async () => ({ error: PQ_POOL_ERROR });
+    await expect(connect(w)).rejects.toMatchObject({ code: "UNSUPPORTED_POOL_MODE" });
+  });
+
+  it("keeps other unsupported_protocol answers as pool errors", async () => {
+    const w = await world();
+    w.rpc = async () => ({ error: { ...PQ_POOL_ERROR, data: { depin_error: "unsupported_protocol", expected_protocol: 6, mode: "classic" } } });
+    await expect(connect(w)).rejects.toMatchObject({ code: "POOL_ERROR" });
+  });
+
+  it("requires an SDK that speaks RPC 6", async () => {
     const w = await world();
     await expect(
       createDepinDeviceClient({

@@ -4,8 +4,12 @@
  * The device runs the pool protocol: it signs every RPC 6 request, verifies
  * the pinned pool's signed replies and opens format-3 envelopes with its
  * DePIN key. This module only transports JSON-RPC between the device and the
- * node and uses `@neuraiproject/neurai-depin-msg` 5 for the public-key work:
- * recipient checks, content encryption and sender-signature verification.
+ * node and uses `@neuraiproject/neurai-depin-msg` 5 or 6 for the public-key
+ * work: recipient checks, content encryption and sender-signature verification.
+ *
+ * Only pools in the classic mode are supported. A pool in the PQ mode (RPC 7,
+ * format 4, ML-KEM-768) refuses RPC 6 and the client stops with
+ * `UNSUPPORTED_POOL_MODE`.
  *
  * ```ts
  * import * as sdk from "@neuraiproject/neurai-depin-msg";
@@ -56,8 +60,9 @@ type SdkValidation = {
 };
 
 /**
- * The parts of `@neuraiproject/neurai-depin-msg` 5 this client uses. Pass the
- * module namespace: `import * as sdk from "@neuraiproject/neurai-depin-msg"`.
+ * The classic-mode parts of `@neuraiproject/neurai-depin-msg` 5 or 6 this
+ * client uses. Pass the module namespace:
+ * `import * as sdk from "@neuraiproject/neurai-depin-msg"`.
  */
 export interface DepinSdk {
   DEPIN_RPC_PROTOCOL: number;
@@ -226,12 +231,30 @@ function supports(list: unknown, version: number): boolean {
   return Array.isArray(list) && list.includes(version);
 }
 
+/**
+ * Error for a node answer that is not a result. A pool in another mode names
+ * the protocol it serves (Neurai doc/depin-pq-mode.md §6.1). The hint is
+ * unsigned: it only explains why the client stops and is never followed.
+ */
+function nodeError(error: unknown): DepinDeviceError {
+  const data = isObject(error) && isObject(error.data) ? error.data : null;
+  if (data?.depin_error === "unsupported_protocol" && data.expected_protocol !== 6) {
+    const mode = typeof data.mode === "string" ? data.mode : "unknown";
+    return new DepinDeviceError(
+      "UNSUPPORTED_POOL_MODE",
+      `The pool serves DePIN protocol ${String(data.expected_protocol)} (${mode} mode); ` +
+        "NeuraiHW firmware supports classic-mode pools (protocol 6) only"
+    );
+  }
+  return new DepinDeviceError("POOL_ERROR", `The node returned an error: ${JSON.stringify(error)}`);
+}
+
 export async function createDepinDeviceClient(
   options: DepinDeviceClientOptions
 ): Promise<DepinDeviceClient> {
   const { device, sdk, rpc, token, poolRoot, poolPubKey } = options;
   if (sdk?.DEPIN_RPC_PROTOCOL !== 6) {
-    throw new DepinDeviceError("INVALID_ARGUMENT", "createDepinDeviceClient needs @neuraiproject/neurai-depin-msg 5 (RPC 6)");
+    throw new DepinDeviceError("INVALID_ARGUMENT", "createDepinDeviceClient needs @neuraiproject/neurai-depin-msg 5 or 6 (RPC 6)");
   }
   if (typeof rpc !== "function") {
     throw new DepinDeviceError("INVALID_ARGUMENT", "rpc must be a JSON-RPC transport function");
@@ -267,7 +290,7 @@ export async function createDepinDeviceClient(
         throw new DepinDeviceError("POOL_ERROR", "The node reply does not answer the prepared request");
       }
       if (answer.error !== null && answer.error !== undefined) {
-        throw new DepinDeviceError("POOL_ERROR", `The node returned an error: ${JSON.stringify(answer.error)}`);
+        throw nodeError(answer.error);
       }
       if (!isObject(answer.result)) {
         throw new DepinDeviceError("POOL_ERROR", "The node reply has no RPC 6 result");
