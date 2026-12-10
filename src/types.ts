@@ -142,6 +142,12 @@ export interface IPingResponse {
   depin_ecies_format?: number;
   /** Maximum decoded bytes accepted by a DePIN decrypt or sign request. */
   depin_max_decrypt_bytes?: number;
+  /** DePIN RPC protocol of the PQ mode (7), with capability `depin_pq_v1`. */
+  depin_pq_rpc_version?: number;
+  /** Envelope format of the PQ mode (4). */
+  depin_pq_message_format?: number;
+  /** Reception key suite of the PQ mode (`ML-KEM-768`). */
+  depin_kem_suite?: string;
 }
 
 export interface IDeviceInfo {
@@ -326,14 +332,16 @@ export type IDepinSessionStatusResponse =
 
 export interface IDepinIdentityResponse {
   status: string;
-  /** DePIN address of the requested family (Legacy P2PKH or strict ECDSA v3). */
+  /** DePIN address of the requested family (Legacy P2PKH, strict ECDSA v3 or, in the PQ mode, strict PQ v2). */
   address: string;
   /** Genesis hash of the device network, display order, lowercase hex. */
   genesis: string;
-  /** Compressed secp256k1 public key (33 bytes), hex. */
+  /** Compressed secp256k1 public key (33 bytes), hex; for `strict_pq` the ML-DSA-44 key (1312 bytes). */
   pubkey: string;
-  /** BIP44 derivation path of the DePIN identity key. */
+  /** Derivation path of the DePIN identity key (`m/44'…`, `m/84'…` or `m_pq/…`). */
   path: string;
+  /** Family of the identity (firmware with the PQ mode). */
+  address_type?: string;
   /** `"xna"` (mainnet) or `"xna-test"` (testnet). */
   network: string;
   protocol_version: number;
@@ -412,6 +420,69 @@ export interface IDepinSignDigestResponse {
   pubkey: string;
 }
 
+// ─── DePIN PQ mode (RPC 7, envelope format 4) ───────────────────────────────
+// Firmware advertising `depin_pq_v1` keeps the identity's signing key and its
+// receive/v1 ML-KEM-768 reception key. It signs RPC 7 requests and format-4
+// messages, opens format-4 envelopes and signs the NKEM registration. The host
+// runs the transport (encapsulation to the pool, sealing, the pool signature
+// check) with neurai-depin-msg 6.0.1 or later.
+
+/** Address family of a PQ-mode identity. `strict_pq` exists on testnet only. */
+export type DepinPqAddressType = "legacy" | "strict_ecdsa" | "strict_pq";
+
+export interface IDepinPqSessionResponse extends IDepinSessionResponse {
+  mode: "pq";
+  /** DePIN address of the session's family. */
+  address: string;
+  address_type: DepinPqAddressType;
+}
+
+/** Reply to `get_depin_kem_key`: the receive/v1 reception key of the identity. */
+export interface IDepinKemKeyResponse {
+  status: string;
+  address: string;
+  address_type: DepinPqAddressType;
+  suite: "ML-KEM-768";
+  /** ML-KEM-768 encapsulation key (1184 bytes), hex. */
+  kem_pubkey: string;
+  /** SHA256(kem_pubkey), hex. */
+  kem_key_id: string;
+  /** Recipient id of the address in format-4 envelopes, hex. */
+  dest_id: string;
+  /** Genesis hash of the device network, display order. */
+  genesis: string;
+  /** `"xna"` (mainnet) or `"xna-test"` (testnet). */
+  network: string;
+  mnemonic_words: number;
+  /** Present with fewer than 24 mnemonic words. */
+  warning?: string;
+}
+
+export interface IDepinPqSignRequestResponse {
+  status: string;
+  /** Base64 message signature over "DEPIN-RPC-REQUEST-v7|" ‖ request_hash. */
+  signature: string;
+  /** Hex SHA256 of the R7 preimage the device rebuilt. */
+  request_hash: string;
+  op_count: number;
+}
+
+export interface IDepinPqSignMessageResponse {
+  status: string;
+  /** Base64 message signature over "DEPIN-MSG-v4|" ‖ hex(digest). */
+  signature: string;
+  /** Message hash as the node displays it: hex(reverse(digest)). */
+  message_hash: string;
+  op_count: number;
+}
+
+/** Reply to `depin_kem_register`: the signed NKEM registration. */
+export interface IDepinKemRegisterResponse {
+  status: string;
+  tx: string;
+  txid: string;
+}
+
 export interface IErrorResponse {
   status: "error";
   message: string;
@@ -438,6 +509,11 @@ export type DeviceResponse =
   | IDepinPlaintextResponse
   | IDepinSignResponse
   | IDepinSignDigestResponse
+  | IDepinPqSessionResponse
+  | IDepinKemKeyResponse
+  | IDepinPqSignRequestResponse
+  | IDepinPqSignMessageResponse
+  | IDepinKemRegisterResponse
   | IErrorResponse
   | IProcessingResponse;
 

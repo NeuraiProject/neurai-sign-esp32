@@ -20,7 +20,7 @@
 
 import { rawAmountForDevice, type RawAmount, type DecimalAmount } from "./amounts.js";
 import { normalizeSigningDisplay } from "./display.js";
-import { DEPIN_REQUIRED_CAPABILITIES, DepinDeviceError } from "./depin-errors.js";
+import { DEPIN_PQ_REQUIRED_CAPABILITIES, DEPIN_REQUIRED_CAPABILITIES, DepinDeviceError } from "./depin-errors.js";
 import { SerialConnection } from "./serial.js";
 import { Buffer } from "buffer";
 import { assertDeviceCanSignPSBT, buildPSBT, finalizeSignedPSBT } from "./psbt.js";
@@ -42,10 +42,16 @@ import type {
   IAddressResponse,
   IBip32PubkeyResponse,
   DepinAddressType,
+  DepinPqAddressType,
   DepinDeviceRpcRequest,
   IDepinIdentityResponse,
+  IDepinKemKeyResponse,
+  IDepinKemRegisterResponse,
   IDepinMessageHeader,
   IDepinPlaintextResponse,
+  IDepinPqSessionResponse,
+  IDepinPqSignMessageResponse,
+  IDepinPqSignRequestResponse,
   IDepinPrepareRpcResponse,
   IDepinSessionResponse,
   IDepinSessionStatusResponse,
@@ -436,7 +442,7 @@ export class NeuraiESP32 {
    * genesis and BIP44 path. Inside a session it returns the session's address
    * without prompting; otherwise the owner approves the reveal on the device.
    */
-  async getDepinIdentity(options?: { addressType?: DepinAddressType }): Promise<IDepinIdentityResponse> {
+  async getDepinIdentity(options?: { addressType?: DepinAddressType | DepinPqAddressType }): Promise<IDepinIdentityResponse> {
     const command: Record<string, unknown> = { action: "get_depin_identity" };
     if (this.depinSessionKey) command.session_key = this.depinSessionKey;
     else command.address_type = options?.addressType ?? "legacy";
@@ -603,6 +609,247 @@ export class NeuraiESP32 {
     const status = response as IDepinSessionStatusResponse;
     if (!status.active) this.depinSessionKey = null;
     return status;
+  }
+
+  // ─── DePIN PQ mode (RPC 7, envelope format 4) ──────────────────────────────
+  // The device keeps the identity's signing key and its receive/v1 ML-KEM-768
+  // reception key; the host runs the pool transport with neurai-depin-msg. For
+  // the complete flow use `createDepinDevicePqIdentity`, which turns these calls
+  // into an identity the SDK's PQ flows accept.
+
+  /**
+   * Check that the firmware implements the DePIN PQ mode (RPC 7, format 4,
+   * ML-KEM-768) and return its decoded-input limit. Throws
+   * {@link DepinDeviceError} `UNSUPPORTED_FIRMWARE` otherwise.
+   */
+  async getDepinPqSupport(): Promise<{ maxDecryptBytes: number }> {
+    const ping = this.pingInfo ?? (await this.ping());
+    const capabilities = ping.capabilities ?? [];
+    const missing = DEPIN_PQ_REQUIRED_CAPABILITIES.filter((c) => !capabilities.includes(c));
+    const maxDecryptBytes = ping.depin_max_decrypt_bytes;
+    if (
+      missing.length > 0 ||
+      ping.depin_pq_rpc_version !== 7 ||
+      ping.depin_pq_message_format !== 4 ||
+      ping.depin_kem_suite !== "ML-KEM-768" ||
+      !Number.isSafeInteger(maxDecryptBytes) ||
+      (maxDecryptBytes as number) <= 0
+    ) {
+      throw new DepinDeviceError(
+        "UNSUPPORTED_FIRMWARE",
+        "This firmware does not implement the DePIN PQ mode (RPC 7, format 4, ML-KEM-768)" +
+          (missing.length ? ` (missing ${missing.join(", ")})` : "")
+      );
+    }
+    return { maxDecryptBytes: maxDecryptBytes as number };
+  }
+
+  /**
+   * Open a DePIN session in the PQ mode on a channel token of a pool pinned by
+   * its strict PQ address. Prompts the owner for one physical approval showing
+   * the token, address family, pool root and pool address. While active, the
+   * device signs requests and messages and opens envelopes of that channel
+   * without per-operation prompts, bounded like a classic session.
+   *
+   * Deriving the reception key (and the ML-DSA key for `strict_pq`) takes a
+   * few seconds before the prompt appears.
+   */
+  async depinPqSessionBegin(options: {
+    token: string;
+    /** Pool root token; `token` must be the root or one of its sections. */
+    poolRoot: string;
+    /** Strict PQ address of the pool (witness v2), from a trusted channel. */
+    poolAddress: string;
+    addressType?: DepinPqAddressType;
+    /** Idle window in minutes (1–60, default 15). */
+    ttlMinutes?: number;
+    /** In-session operation cap per minute (default 100, at most 1000). */
+    ratePerMin?: number;
+  }): Promise<IDepinPqSessionResponse> {
+    await this.getDepinPqSupport();
+    if (typeof options.poolAddress !== "string" || !options.poolAddress) {
+      throw new DepinDeviceError("INVALID_ARGUMENT", "poolAddress is required");
+    }
+    const command: Record<string, unknown> = {
+      action: "depin_session_begin",
+      mode: "pq",
+      token: options.token,
+      pool_root: options.poolRoot,
+      pool_address: options.poolAddress,
+      address_type: options.addressType ?? "legacy",
+    };
+    if (options.ttlMinutes !== undefined) command.ttl_minutes = options.ttlMinutes;
+    if (options.ratePerMin !== undefined) command.rate_per_min = options.ratePerMin;
+
+    // Key derivation, then a physical approval (up to ~30 s).
+    const response = await this.serial.sendCommand(command, 60000);
+    this.assertSuccess(response);
+    const session = response as IDepinPqSessionResponse;
+    if (typeof session.session_key !== "string" || !/^[0-9a-f]{32}$/.test(session.session_key)) {
+      throw new DepinDeviceError("UNSUPPORTED_FIRMWARE", "The device did not return a session capability key");
+    }
+    if (session.mode !== "pq" || typeof session.address !== "string" || !session.address) {
+      throw new DepinDeviceError("UNSUPPORTED_FIRMWARE", "The device did not open a PQ-mode session");
+    }
+    this.depinSessionKey = session.session_key;
+    return session;
+  }
+
+  /**
+   * Read the receive/v1 ML-KEM-768 reception key of the DePIN identity: what
+   * its NKEM registration publishes and what senders encrypt to. Inside a
+   * session it answers for the session's family without prompting; otherwise
+   * the owner approves the reveal on the device.
+   */
+  async getDepinKemKey(options?: { addressType?: DepinPqAddressType }): Promise<IDepinKemKeyResponse> {
+    // The family applies when the device no longer knows the cached session.
+    const command: Record<string, unknown> = { action: "get_depin_kem_key", address_type: options?.addressType ?? "legacy" };
+    if (this.depinSessionKey) command.session_key = this.depinSessionKey;
+    const response = await this.serial.sendCommand(command, 60000);
+    this.assertSuccess(response);
+    const key = response as IDepinKemKeyResponse;
+    if (
+      !/^[0-9a-f]{2368}$/.test(key.kem_pubkey) ||
+      !/^[0-9a-f]{64}$/.test(key.kem_key_id) ||
+      !/^[0-9a-f]{42}([0-9a-f]{24})?$/.test(key.dest_id) ||
+      !/^[0-9a-f]{64}$/.test(key.genesis) ||
+      typeof key.address !== "string" ||
+      !key.address
+    ) {
+      throw new DepinDeviceError("DEVICE_PROTOCOL", "The device returned a malformed reception key");
+    }
+    return key;
+  }
+
+  /**
+   * Sign an RPC 7 request. `request` is the inner object neurai-depin-msg
+   * builds (`createDepinRpcRequestPQ`, still without a signature); the device
+   * rebuilds the R7 preimage from it and signs only requests of its own
+   * address, the session channel and the pinned pool. A `depinsubmitmsg`
+   * request travels with its message as Base64 beside it, to fit the line.
+   */
+  async depinPqSignRequest(params: {
+    method: string;
+    request: Record<string, unknown>;
+  }): Promise<IDepinPqSignRequestResponse> {
+    const { method } = params;
+    let request = params.request;
+    const command: Record<string, unknown> = { action: "depin_pq_sign_request", method };
+    if (method === "depinsubmitmsg") {
+      const args = request.args as { message?: unknown } | undefined;
+      if (typeof args?.message !== "string") {
+        throw new DepinDeviceError("INVALID_ARGUMENT", "A depinsubmitmsg request carries its message in args.message");
+      }
+      command.message_b64 = await this.depinPqBinaryField(args.message);
+      request = { ...request, args: {} };
+    }
+    command.request = request;
+    const response = await this.serial.sendCommand({ ...command, ...this.depinSessionFields() }, 35000);
+    this.assertSuccess(response);
+    const signed = response as IDepinPqSignRequestResponse;
+    if (typeof signed.signature !== "string" || !/^[0-9a-f]{64}$/.test(signed.request_hash)) {
+      throw new DepinDeviceError("DEVICE_PROTOCOL", "The device returned a malformed request signature");
+    }
+    return signed;
+  }
+
+  /**
+   * Sign a format-4 message. The host builds the envelope with public keys
+   * only; the device checks it is well formed, derives the context and digest
+   * from these header fields and signs for the session address and channel.
+   */
+  async depinPqSignMessage(
+    params: IDepinMessageHeader & { encryptedPayloadHex: string }
+  ): Promise<IDepinPqSignMessageResponse> {
+    const response = await this.serial.sendCommand(
+      {
+        action: "depin_pq_sign_message",
+        token: params.token,
+        sender: params.sender,
+        timestamp: params.timestamp,
+        message_type: params.messageType,
+        encrypted_payload_b64: await this.depinPqBinaryField(params.encryptedPayloadHex),
+        ...this.depinSessionFields(),
+      },
+      35000
+    );
+    this.assertSuccess(response);
+    const signed = response as IDepinPqSignMessageResponse;
+    if (typeof signed.signature !== "string" || !/^[0-9a-f]{64}$/.test(signed.message_hash)) {
+      throw new DepinDeviceError("DEVICE_PROTOCOL", "The device returned a malformed message signature");
+    }
+    return signed;
+  }
+
+  /**
+   * Open a format-4 envelope of the session channel with the identity's
+   * reception key. The header fields must be the ones the sender signed.
+   * Fails with `not_for_us` without an entry for this identity and with
+   * `not_authentic` when the envelope does not authenticate.
+   */
+  async depinPqOpen(
+    params: IDepinMessageHeader & { encryptedPayloadHex: string }
+  ): Promise<IDepinPlaintextResponse> {
+    const response = await this.serial.sendCommand(
+      {
+        action: "depin_pq_open",
+        token: params.token,
+        sender: params.sender,
+        timestamp: params.timestamp,
+        message_type: params.messageType,
+        encrypted_payload_b64: await this.depinPqBinaryField(params.encryptedPayloadHex),
+        ...this.depinSessionFields(),
+      },
+      35000
+    );
+    this.assertSuccess(response);
+    return response as IDepinPlaintextResponse;
+  }
+
+  /**
+   * Sign the NKEM registration of the identity's reception key (Neurai
+   * doc/depin-pq-mode.md §4.1). `txHex` is the unsigned transaction: one input
+   * spending plain XNA of the identity's address, output 0 back to the same
+   * address, output 1 the value-0 NKEM script of this device's key.
+   * `prevTxHex` is the transaction that input spends. The device checks the
+   * whole template and ALWAYS asks for a physical approval showing the fee.
+   * Inside a live session it uses the session's family, otherwise `addressType`.
+   */
+  async depinKemRegister(params: {
+    txHex: string;
+    prevTxHex: string;
+    addressType?: DepinPqAddressType;
+  }): Promise<IDepinKemRegisterResponse> {
+    // The family applies when the device no longer knows the cached session.
+    const command: Record<string, unknown> = {
+      action: "depin_kem_register",
+      tx: params.txHex,
+      prev_tx: params.prevTxHex,
+      address_type: params.addressType ?? "legacy",
+    };
+    if (this.depinSessionKey) command.session_key = this.depinSessionKey;
+    const response = await this.serial.sendCommand(command, 70000);
+    this.assertSuccess(response);
+    const signed = response as IDepinKemRegisterResponse;
+    if (typeof signed.tx !== "string" || !/^[0-9a-f]{64}$/.test(signed.txid)) {
+      throw new DepinDeviceError("DEVICE_PROTOCOL", "The device returned a malformed registration");
+    }
+    return signed;
+  }
+
+  /** Base64 of PQ-mode binary input, after checking the device's size limit. */
+  private async depinPqBinaryField(hex: string): Promise<string> {
+    const { maxDecryptBytes } = await this.getDepinPqSupport();
+    if (typeof hex !== "string" || hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/.test(hex)) {
+      throw new DepinDeviceError("INVALID_ARGUMENT", "DePIN binary input must be non-empty lowercase hex");
+    }
+    if (hex.length / 2 > maxDecryptBytes) {
+      throw new DepinDeviceError(
+        "TOO_LARGE",
+        `DePIN input is ${hex.length / 2} bytes; this device accepts at most ${maxDecryptBytes}`
+      );
+    }
+    return Buffer.from(hex, "hex").toString("base64");
   }
 
   /**

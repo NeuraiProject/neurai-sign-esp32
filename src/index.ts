@@ -18,7 +18,15 @@ export type {
   DepinSdk,
   DepinSendResult,
 } from "./depin-client.js";
-export { DepinDeviceError, DEPIN_REQUIRED_CAPABILITIES } from "./depin-errors.js";
+export { createDepinDevicePqIdentity, depinPqOwnEntryEnvelope } from "./depin-pq-identity.js";
+export type {
+  DepinDeviceExclusive,
+  DepinDevicePqIdentity,
+  DepinDevicePqIdentityOptions,
+  DepinPqEnvelopeHeader,
+  DepinPqSigningInfo,
+} from "./depin-pq-identity.js";
+export { DepinDeviceError, DEPIN_PQ_REQUIRED_CAPABILITIES, DEPIN_REQUIRED_CAPABILITIES } from "./depin-errors.js";
 export type { DepinDeviceErrorCode } from "./depin-errors.js";
 
 // PSBT utilities
@@ -152,6 +160,12 @@ export type {
   IDepinIdentityResponse,
   IDepinSignResponse,
   IDepinSignDigestResponse,
+  DepinPqAddressType,
+  IDepinPqSessionResponse,
+  IDepinKemKeyResponse,
+  IDepinPqSignRequestResponse,
+  IDepinPqSignMessageResponse,
+  IDepinKemRegisterResponse,
   IErrorResponse,
   ISerialOptions,
   ISerialPortFilter,

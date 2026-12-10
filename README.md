@@ -240,14 +240,12 @@ It requires NeuraiHW firmware built with NeuraiDepinMsg 2.0.0 that advertises
 refused with `DepinDeviceError` code `UNSUPPORTED_FIRMWARE` before a DePIN
 command is sent.
 
-Only pools in the **classic mode** (`-depinmode=classic`, the node default)
-work with the device. A pool in the **PQ mode** (`-depinmode=pq`: RPC 7,
-envelope format 4, ML-KEM-768 reception keys) answers RPC 6 with
-`unsupported_protocol`; the client stops with `DepinDeviceError` code
-`UNSUPPORTED_POOL_MODE` and never switches protocol on that unsigned answer.
-The PQ mode needs firmware that derives and registers an ML-KEM-768 key
-(`NKEM`), seals requests and verifies the pool's ML-DSA-44 signature; current
-NeuraiHW firmware does not.
+This client works with pools in the **classic mode** (`-depinmode=classic`,
+the node default). A pool in the **PQ mode** (`-depinmode=pq`: RPC 7, envelope
+format 4, ML-KEM-768 reception keys) answers RPC 6 with `unsupported_protocol`;
+the client stops with `DepinDeviceError` code `UNSUPPORTED_POOL_MODE` and never
+switches protocol on that unsigned answer. For those pools see
+[DePIN messaging in the PQ mode](#depin-messaging-in-the-pq-mode-rpc-7-envelope-format-4).
 
 ```ts
 import * as sdk from "@neuraiproject/neurai-depin-msg";
@@ -341,6 +339,118 @@ To send or receive, the DePIN address must hold a token of the pool and its
 public key must be visible on-chain, so the pool and the other members can
 encrypt to it. Fund the DePIN address and spend from it once, signing with
 `depinSignDigest`. Bootstrap works without membership.
+
+### DePIN messaging in the PQ mode (RPC 7, envelope format 4)
+
+In the PQ mode the host runs the pool transport with
+`@neuraiproject/neurai-depin-msg` **6.0.1 or later**: discovery, the
+encapsulation to the pool's ML-KEM-768 transport key, sealing, the check of the
+pool's ML-DSA-44 signature, recipient lookup and content encryption. None of it
+needs a secret. The device keeps the identity's signing key and its receive/v1
+ML-KEM-768 reception key (derived from the seed, like the SDK's
+`deriveDepinReceiveKeys`) and does every operation that needs them.
+
+`createDepinDevicePqIdentity` turns the device into the identity object the
+SDK's PQ flows take, so the same code reads and sends with a software key or
+with the device:
+
+```ts
+import * as sdk from "@neuraiproject/neurai-depin-msg";
+import { createDepinDevicePqIdentity } from "@neuraiproject/neurai-sign-esp32";
+
+// The SDK's transport: call(method, params) resolves with the JSON-RPC `result`.
+const rpc = { call: (method, params) => jsonRpc(url, method, params) };
+const pool = await sdk.getDepinPoolInfo({ rpc, trust: { mode: "pinned", pin }, network: "test" });
+
+// One physical approval: channel, address family, pool root and pool address.
+const identity = await createDepinDevicePqIdentity({
+  device,
+  token: "&POOL/CHANNEL",
+  poolRoot: pool.context.pool_root,
+  poolAddress: pool.context.pool_address,
+  addressType: "legacy", // or "strict_ecdsa"; "strict_pq" on testnet
+});
+
+const { challenge } = await sdk.requestDepinChallenge({ rpc, context: pool.context, identity, token: identity.token });
+const page = await sdk.receiveDepinMessages({
+  rpc, context: pool.context, identity, token: identity.token, challenge, network: "test",
+});
+
+const built = await sdk.buildDepinMessageForPool({
+  rpc, context: pool.context, identity, token: identity.token, network: "test",
+  timestamp: Math.floor(Date.now() / 1000), messageType: "group", message: "Hello",
+  maxRecipients: pool.info.maxrecipients,
+});
+await sdk.submitDepinMessage({ rpc, context: pool.context, identity, messageHex: built.hex });
+
+await identity.end();
+```
+
+What the identity does:
+
+- **`signMessage(text, info)`** sends RPC 7 requests to `depin_pq_sign_request`
+  and format-4 messages to `depin_pq_sign_message`. The device rebuilds each
+  preimage from the structured fields and signs only for its own address, the
+  session channel and the pinned pool; the identity checks that what the device
+  signed is the text the SDK asked for (`DEVICE_MISMATCH` otherwise).
+- **`openPayload(payload, context, header)`** opens a format-4 envelope on the
+  device (`depin_pq_open`): neither the reception key nor any shared secret
+  leaves it. Only this identity's entry crosses the serial line (a format-4
+  envelope with that single entry opens exactly like the whole one), so a read
+  costs the same with 2 recipients or 50. An envelope without an entry for the
+  identity, or of another channel, never reaches the device.
+- A message that does not open fails alone, with code `DEPIN_REPLY_DECRYPT`.
+  Anything else (session ended, `rate_limited`, link lost) aborts the receive,
+  so the SDK never moves a cursor past messages that were not read.
+
+Pass the app's device queue as `exclusive` when other parts of the app talk to
+the device; every device call of the identity runs inside it. Each request
+signature and each envelope opened counts against the session's `ratePerMin`
+(default 100, up to 1000).
+
+The address families and their keys:
+
+| `addressType` | Address | Signing key |
+| --- | --- | --- |
+| `legacy` | P2PKH | `m/44'/<coin>'/100'/0/0` |
+| `strict_ecdsa` | witness v3 (`tnq1r…` / `nq1r…`) | `m/84'/<coin>'/100'/0/0` |
+| `strict_pq` | witness v2 (`tpq1z…`), testnet only | ML-DSA-44, `m_pq/100'/1'/100'/0'/0'` |
+
+Every family reads with its receive/v1 key: HKDF-SHA512 of the BIP39 seed over
+the genesis and the address's `dest_id`, then ML-KEM-768 key generation. With
+fewer than 24 mnemonic words the device reports `receiveWarning`.
+
+#### Registering the reception key (NKEM)
+
+Senders encrypt to the key an address published on-chain in an `NKEM` output.
+`depinKemRegister` signs that registration: build an unsigned transaction with
+one input spending plain XNA of the DePIN address, output 0 back to the same
+address and output 1 the value-0 script of `sdk.buildNkemScript(kemPublicKey)`,
+and pass the previous transaction of that input. The device checks the whole
+template against its own key and always asks for a physical approval showing
+the fee.
+
+```ts
+const key = await device.getDepinKemKey({ addressType: "legacy" }); // prompts outside a session
+const signed = await device.depinKemRegister({ txHex: unsignedHex, prevTxHex, addressType: "legacy" });
+// broadcast signed.tx
+```
+
+#### Device calls (PQ mode)
+
+| Method | Device command | Notes |
+| --- | --- | --- |
+| `getDepinPqSupport()` | `ping` | Requires `depin_pq_v1`, RPC 7, format 4 and ML-KEM-768 |
+| `depinPqSessionBegin({ token, poolRoot, poolAddress, addressType?, ttlMinutes?, ratePerMin? })` | `depin_session_begin` (`mode: "pq"`) | One physical approval; derives the keys first |
+| `getDepinKemKey({ addressType? })` | `get_depin_kem_key` | Reception key, key id, `dest_id`. Prompts outside a session |
+| `depinPqSignRequest({ method, request })` | `depin_pq_sign_request` | `request` as `createDepinRpcRequestPQ` builds it |
+| `depinPqSignMessage({ token, sender, timestamp, messageType, encryptedPayloadHex })` | `depin_pq_sign_message` | Signature and `message_hash` |
+| `depinPqOpen({ token, sender, timestamp, messageType, encryptedPayloadHex })` | `depin_pq_open` | `not_for_us` / `not_authentic` |
+| `depinKemRegister({ txHex, prevTxHex, addressType? })` | `depin_kem_register` | Always asks; returns `{ tx, txid }` |
+
+It requires NeuraiHW firmware that advertises `depin_pq_v1`,
+`depin_pq_rpc_version: 7`, `depin_pq_message_format: 4` and
+`depin_kem_suite: "ML-KEM-768"` in `ping` (the Matrix builds of 0.2.5 and later).
 
 ### Provision an unconfigured device (`setup_seed`)
 
@@ -796,6 +906,7 @@ Main class for device interaction.
 | `signPsbt(base64, display?)` | Sign a PSBT and optionally send display metadata |
 | `signMessage(message)` | Sign a message to prove address ownership (requires confirmation) |
 | `getDepinSupport()` and the `depin*` methods | DePIN messaging over RPC 6; see [DePIN messaging](#depin-messaging-rpc-6-envelope-format-3) |
+| `getDepinPqSupport()` and the `depinPq*` / `*Kem*` methods | DePIN PQ mode; see [the PQ mode](#depin-messaging-in-the-pq-mode-rpc-7-envelope-format-4) |
 | `signTransaction(opts)` | Build + sign + finalize in one call; auto-routes legacy (PSBT) vs PQ (`sign_tx`) by device mode |
 | `signPqTransaction(opts)` | Spend from a PQ address: build raw tx + sign via `sign_tx` (used internally by `signTransaction` in PQ mode) |
 
@@ -921,6 +1032,28 @@ those strings. The reviewed firmware reads `amount` using ArduinoJson
 ArduinoJson parser was checked on the host up to MAX_MONEY; this does not replace
 an on-device signing and display check of the firmware installed on your ESP32.
 No global bigint JSON serializer is required.
+
+## Upgrading to 0.11.0
+
+The device takes part in DePIN pools of the PQ mode (RPC 7, envelope format 4).
+Classic-mode messaging is unchanged.
+
+- New `createDepinDevicePqIdentity`: an identity for the PQ flows of
+  `@neuraiproject/neurai-depin-msg` 6.0.1 or later, which passes the envelope
+  to `signMessage` and the header to `openPayload`. The classic client still
+  works with 5 and 6.0.0.
+- New `NeuraiESP32` methods: `getDepinPqSupport`, `depinPqSessionBegin`,
+  `getDepinKemKey`, `depinPqSignRequest`, `depinPqSignMessage`, `depinPqOpen`
+  and `depinKemRegister`. New types `DepinPqAddressType`,
+  `IDepinPqSessionResponse`, `IDepinKemKeyResponse`,
+  `IDepinPqSignRequestResponse`, `IDepinPqSignMessageResponse` and
+  `IDepinKemRegisterResponse`.
+- New `DepinDeviceError` code `DEPIN_REPLY_DECRYPT`: the device could not open
+  one message. The `UNSUPPORTED_POOL_MODE` message of the classic client now
+  points to the PQ identity.
+- Firmware: the strict ECDSA DePIN identity uses `m/84'/<coin>'/100'/0/0` (it
+  was `m/44'`), so its address changes; register the new address's reception
+  key again.
 
 ## Upgrading to 0.10.0
 

@@ -7,9 +7,9 @@
  * node and uses `@neuraiproject/neurai-depin-msg` 5 or 6 for the public-key
  * work: recipient checks, content encryption and sender-signature verification.
  *
- * Only pools in the classic mode are supported. A pool in the PQ mode (RPC 7,
- * format 4, ML-KEM-768) refuses RPC 6 and the client stops with
- * `UNSUPPORTED_POOL_MODE`.
+ * This client speaks the classic mode. A pool in the PQ mode (RPC 7, format 4,
+ * ML-KEM-768) refuses RPC 6 and the client stops with `UNSUPPORTED_POOL_MODE`;
+ * for those pools use `createDepinDevicePqIdentity` with the SDK's PQ flows.
  *
  * ```ts
  * import * as sdk from "@neuraiproject/neurai-depin-msg";
@@ -243,7 +243,7 @@ function nodeError(error: unknown): DepinDeviceError {
     return new DepinDeviceError(
       "UNSUPPORTED_POOL_MODE",
       `The pool serves DePIN protocol ${String(data.expected_protocol)} (${mode} mode); ` +
-        "NeuraiHW firmware supports classic-mode pools (protocol 6) only"
+        "this client speaks protocol 6; use createDepinDevicePqIdentity for a PQ-mode pool"
     );
   }
   return new DepinDeviceError("POOL_ERROR", `The node returned an error: ${JSON.stringify(error)}`);
