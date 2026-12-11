@@ -323,6 +323,8 @@ export interface IDepinSessionResponse {
   /** In-session operation cap per minute. */
   rate_per_min: number;
   protocol_version: number;
+  /** Family of the session's identity (firmware with the PQ mode). */
+  address_type?: DepinPqAddressType;
 }
 
 /** Reply to `depin_session_status`. */

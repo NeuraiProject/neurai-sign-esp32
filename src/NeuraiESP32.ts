@@ -87,6 +87,10 @@ export class NeuraiESP32 {
   // every session-scoped command. Persist it across restarts with
   // get/setDepinSessionKey (OS keystore only, never plain prefs or logs).
   private depinSessionKey: string | null = null;
+  // Family of that session (null: unknown, e.g. a restored key). A command that
+  // carries the key is answered for the session's family, whatever family it
+  // names, so the key only goes with a request for that same family.
+  private depinSessionFamily: DepinPqAddressType | null = null;
 
   /**
    * @param options Pass `{ transport }` to drive the device over a custom
@@ -437,6 +441,7 @@ export class NeuraiESP32 {
       throw new DepinDeviceError("UNSUPPORTED_FIRMWARE", "The device did not return a session capability key");
     }
     this.depinSessionKey = session.session_key;
+    this.depinSessionFamily = session.address_type ?? (command.address_type as DepinAddressType);
     return session;
   }
 
@@ -448,9 +453,12 @@ export class NeuraiESP32 {
   /**
    * Restore a capability key saved from a previous run (e.g. from the OS
    * keystore). Pair with {@link depinSessionStatus} to confirm it is valid.
+   * Pass the session's family too: without it the key goes with requests of
+   * any family, and the device answers them all for the session's.
    */
-  setDepinSessionKey(key: string | null): void {
+  setDepinSessionKey(key: string | null, addressType?: DepinPqAddressType): void {
     this.depinSessionKey = key;
+    this.depinSessionFamily = key ? (addressType ?? null) : null;
   }
 
   private depinSessionFields(): Record<string, unknown> {
@@ -461,13 +469,27 @@ export class NeuraiESP32 {
   }
 
   /**
+   * The session key for a request of `addressType`: none when the session is
+   * of another family. The device answers a request carrying the key for the
+   * session's family, so a PQ wallet asking for `strict_pq` while a Legacy
+   * session is open would get the Legacy identity back.
+   */
+  private depinSessionKeyFor(addressType?: DepinPqAddressType): string | null {
+    if (!this.depinSessionKey) return null;
+    if (addressType && this.depinSessionFamily && addressType !== this.depinSessionFamily) return null;
+    return this.depinSessionKey;
+  }
+
+  /**
    * Read the device's DePIN identity: address, compressed public key, network
-   * genesis and BIP44 path. Inside a session it returns the session's address
-   * without prompting; otherwise the owner approves the reveal on the device.
+   * genesis and BIP44 path. Inside a session of the same family (or with no
+   * family named) it returns the session's identity without prompting;
+   * otherwise the owner approves the reveal of `addressType` on the device.
    */
   async getDepinIdentity(options?: { addressType?: DepinAddressType | DepinPqAddressType }): Promise<IDepinIdentityResponse> {
     const command: Record<string, unknown> = { action: "get_depin_identity" };
-    if (this.depinSessionKey) command.session_key = this.depinSessionKey;
+    const sessionKey = this.depinSessionKeyFor(options?.addressType);
+    if (sessionKey) command.session_key = sessionKey;
     else command.address_type = options?.addressType ?? "legacy";
     const response = await this.serial.sendCommand(command, 35000);
     this.assertSuccess(response);
@@ -617,6 +639,7 @@ export class NeuraiESP32 {
     );
     this.assertSuccess(response);
     this.depinSessionKey = null;
+    this.depinSessionFamily = null;
   }
 
   /**
@@ -630,7 +653,10 @@ export class NeuraiESP32 {
     );
     this.assertSuccess(response);
     const status = response as IDepinSessionStatusResponse;
-    if (!status.active) this.depinSessionKey = null;
+    if (!status.active) {
+      this.depinSessionKey = null;
+      this.depinSessionFamily = null;
+    }
     return status;
   }
 
@@ -715,19 +741,25 @@ export class NeuraiESP32 {
       throw new DepinDeviceError("UNSUPPORTED_FIRMWARE", "The device did not open a PQ-mode session");
     }
     this.depinSessionKey = session.session_key;
+    this.depinSessionFamily = session.address_type ?? (command.address_type as DepinPqAddressType);
     return session;
   }
 
   /**
    * Read the receive/v1 ML-KEM-768 reception key of the DePIN identity: what
    * its NKEM registration publishes and what senders encrypt to. Inside a
-   * session it answers for the session's family without prompting; otherwise
-   * the owner approves the reveal on the device.
+   * session of the same family (or with no family named) it answers for the
+   * session's family without prompting; otherwise the owner approves the
+   * reveal of `addressType` on the device.
    */
   async getDepinKemKey(options?: { addressType?: DepinPqAddressType }): Promise<IDepinKemKeyResponse> {
+    const sessionKey = this.depinSessionKeyFor(options?.addressType);
     // The family applies when the device no longer knows the cached session.
-    const command: Record<string, unknown> = { action: "get_depin_kem_key", address_type: options?.addressType ?? "legacy" };
-    if (this.depinSessionKey) command.session_key = this.depinSessionKey;
+    const command: Record<string, unknown> = {
+      action: "get_depin_kem_key",
+      address_type: options?.addressType ?? (sessionKey ? this.depinSessionFamily : null) ?? "legacy",
+    };
+    if (sessionKey) command.session_key = sessionKey;
     const response = await this.serial.sendCommand(command, 60000);
     this.assertSuccess(response);
     const key = response as IDepinKemKeyResponse;
@@ -836,21 +868,23 @@ export class NeuraiESP32 {
    * address, output 1 the value-0 NKEM script of this device's key.
    * `prevTxHex` is the transaction that input spends. The device checks the
    * whole template and ALWAYS asks for a physical approval showing the fee.
-   * Inside a live session it uses the session's family, otherwise `addressType`.
+   * Inside a live session of the same family (or with no family named) it uses
+   * the session's family, otherwise `addressType`.
    */
   async depinKemRegister(params: {
     txHex: string;
     prevTxHex: string;
     addressType?: DepinPqAddressType;
   }): Promise<IDepinKemRegisterResponse> {
+    const sessionKey = this.depinSessionKeyFor(params.addressType);
     // The family applies when the device no longer knows the cached session.
     const command: Record<string, unknown> = {
       action: "depin_kem_register",
       tx: params.txHex,
       prev_tx: params.prevTxHex,
-      address_type: params.addressType ?? "legacy",
+      address_type: params.addressType ?? (sessionKey ? this.depinSessionFamily : null) ?? "legacy",
     };
-    if (this.depinSessionKey) command.session_key = this.depinSessionKey;
+    if (sessionKey) command.session_key = sessionKey;
     const response = await this.serial.sendCommand(command, 70000);
     this.assertSuccess(response);
     const signed = response as IDepinKemRegisterResponse;

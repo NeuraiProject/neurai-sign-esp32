@@ -224,9 +224,49 @@ describe("identity and session lifecycle", () => {
     await new NeuraiESP32({ transport: outside.transport }).getDepinIdentity({ addressType: "strict_ecdsa" });
     expect(outside.sent[0]).toEqual({ action: "get_depin_identity", address_type: "strict_ecdsa" });
 
-    const { device, sent } = await deviceWithSession([identity]);
+    const { device, sent } = await deviceWithSession([identity, identity]);
     await device.getDepinIdentity();
     expect(sent[0]).toEqual({ action: "get_depin_identity", session_key: SKEY });
+    await device.getDepinIdentity({ addressType: "legacy" });
+    expect(sent[1]).toEqual({ action: "get_depin_identity", session_key: SKEY });
+  });
+
+  it("asks for another family's identity outside the open session", async () => {
+    // The device answers a request with the key for the session's family: a PQ
+    // wallet sharing the link with a Legacy session would get the Legacy identity.
+    const { device, sent } = await deviceWithSession([
+      { status: "success", address: "tpq1z", pubkey: "", path: "m_pq/100'/1'/100'/0'/0'" } as DeviceResponse,
+      { status: "error", message: "user_declined" },
+      { status: "error", message: "user_declined" },
+    ]);
+    await device.getDepinIdentity({ addressType: "strict_pq" });
+    expect(sent[0]).toEqual({ action: "get_depin_identity", address_type: "strict_pq" });
+    await expect(device.getDepinKemKey({ addressType: "strict_pq" })).rejects.toThrow();
+    expect(sent[1]).toEqual({ action: "get_depin_kem_key", address_type: "strict_pq" });
+    await expect(device.depinKemRegister({ txHex: "01", prevTxHex: "02", addressType: "strict_ecdsa" })).rejects.toThrow();
+    expect(sent[2]).toEqual({ action: "depin_kem_register", tx: "01", prev_tx: "02", address_type: "strict_ecdsa" });
+    // The session itself is untouched.
+    expect(device.getDepinSessionKey()).toBe(SKEY);
+  });
+
+  it("takes the session's family from the device and forgets it with the key", async () => {
+    const mock = createMockTransport([
+      PING_V6,
+      { ...SESSION, address_type: "strict_ecdsa" } as DeviceResponse,
+      { status: "error", message: "user_declined" },
+      { status: "success" } as DeviceResponse,
+      { status: "error", message: "user_declined" },
+    ]);
+    const device = new NeuraiESP32({ transport: mock.transport });
+    // Asked for Legacy, the device reports the family it opened.
+    await device.depinSessionBegin({ token: TOKEN, poolPubKey: POOL_KEY, poolRoot: ROOT });
+    await expect(device.getDepinKemKey()).rejects.toThrow();
+    expect(mock.sent[2]).toEqual({ action: "get_depin_kem_key", address_type: "strict_ecdsa", session_key: SKEY });
+    await device.depinSessionEnd();
+    // A restored key of unknown family goes with any request, as before.
+    device.setDepinSessionKey(SKEY);
+    await expect(device.getDepinKemKey({ addressType: "strict_pq" })).rejects.toThrow();
+    expect(mock.sent[4]).toEqual({ action: "get_depin_kem_key", address_type: "strict_pq", session_key: SKEY });
   });
 
   it("depinSessionStatus clears the key when the session is gone", async () => {
