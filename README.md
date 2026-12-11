@@ -11,7 +11,8 @@ Uses [bitcoinjs-lib](https://www.npmjs.com/package/bitcoinjs-lib) v7 for
 PSBT construction and the Web Serial API for device communication.
 
 It also supports **Post-Quantum (ML-DSA-44 / AuthScript) addresses**: sending to
-them and spending from the device's PQ address (`nc1p…`/`tnc1p…`). The library
+them and spending from the device's PQ address (strict PQ witness v2,
+`pq1z…`/`tpq1z…`; `nc1p…`/`tnc1p…` up to firmware 0.2.7). The library
 auto-detects the device mode from `info` and routes accordingly — see
 [Post-Quantum support](#post-quantum-pq--ml-dsa-44-support). Outputs can pay to
 every Neurai address type — see [Address types](#address-types).
@@ -22,6 +23,12 @@ every Neurai address type — see [Address types](#address-types).
 > `nq1…`/`tnq1…` now means strict ECDSA witness v3. See
 > [Upgrading to 0.7.0](#upgrading-to-070).
 
+> **0.13.0: the device's PQ address is strict PQ witness v2** (`pq1z…` /
+> `tpq1z…`), the PQ wallet address of the node and of neurai-key `xna-pq`.
+> Firmware up to 0.2.7 used the generic AuthScript v1 address of the same key
+> (`tnc1p…`), a contract-style address. See
+> [Upgrading to 0.13.0](#upgrading-to-0130).
+
 ##
 
 EXPERIMENTAL.
@@ -31,7 +38,7 @@ This library supports:
 - Asset transfers
 - BIP32 account discovery via `get_bip32_pubkey`
 - Message signing (prove address ownership)
-- **Post-Quantum addresses (ML-DSA-44 / AuthScript)** — send to and spend from `nc1p…`/`tnc1p…`
+- **Post-Quantum addresses (ML-DSA-44 / AuthScript)** — send to and spend from `pq1z…`/`tpq1z…` (and the `nc1p…`/`tnc1p…` address of firmware up to 0.2.7)
 - Sending to every Neurai address type: Legacy P2PKH, `nc1p…`, `pq1z…`, `nq1r…`
 - Strict ECDSA witness v3 (`nq1r…`) inputs through `sign_psbt` (firmware built with uNeurai >= 0.2.0)
 - Devices in ECDSA mode (`key_type: "ecdsa"`, testnet): HD wallet at `m/84'` with `tnq1r…` addresses
@@ -531,23 +538,30 @@ orthogonal axes:
   AuthScript, testnet-only)
 
 The library reads `info.key_type` and routes automatically — the same
-`getAddress()` / `signTransaction()` calls work in every mode. PQ uses the
-generic AuthScript witness-v1 format (`nc1p…` mainnet / `tnc1p…` testnet;
-authType `0x01`, witnessScript `OP_TRUE`), which cannot be represented in a
-PSBT, so spending from PQ uses a raw-transaction transport (`sign_tx`) under the
-hood. See [`docs/pq-protocol-design.md`](./docs/pq-protocol-design.md).
+`getAddress()` / `signTransaction()` calls work in every mode. The PQ address
+is strict PQ witness v2 (`pq1z…` mainnet / `tpq1z…` testnet; authType `0x01`,
+witnessScript `OP_TRUE` fixed by consensus), the node wallet's PQ address. It
+cannot be represented in a PSBT, so spending from PQ uses a raw-transaction
+transport (`sign_tx`) under the hood. See
+[`docs/pq-protocol-design.md`](./docs/pq-protocol-design.md).
 
 > The device exposes **only the public key** of its single address; the library
-> derives the `nc1p…`/`tnc1p…` address from that pubkey + mode. The firmware
-> sends `auth_type` / `witness_script` in snake_case; `getAddress()` returns them
-> as `authType` / `witnessScript`.
+> derives the address from that pubkey + mode and checks it against the address
+> the device reports. The firmware sends `auth_type` / `witness_script` /
+> `witness_version` in snake_case; `getAddress()` returns them as `authType` /
+> `witnessScript` / `witnessVersion`.
 
-> Firmware built against uNeurai < 0.2.0 still reports its address as
+> Firmware up to 0.2.7 used the generic AuthScript v1 address of the same key
+> (`nc1p…`/`tnc1p…`, `5120<C>`) and reports no `witness_version`. Current
+> firmware (capability `sign_tx_pq_strict`) still signs inputs at that old
+> address, so coins left there stay spendable: `sign_tx` signs each input by its
+> `script_pub_key`. Older firmware signs every input as v1, so
+> `signPqRawTransaction` refuses `pq1z…` inputs for it before sending anything.
+> Strict ECDSA v3 prevouts are always refused.
+
+> Firmware built against uNeurai < 0.2.0 still reports its v1 address as
 > `nq1p…`/`tnq1p…` in `info`; `getInfo()` / `getAddress()` re-encode it to the
-> valid `nc1p…`/`tnc1p…` form (same scriptPubKey), so it keeps working as a
-> change address. The strict PQ family (witness v2, `pq1z…`) is not produced by
-> the current firmware; `sign_tx` refuses v2/v3 prevouts before contacting the
-> device.
+> valid `nc1p…`/`tnc1p…` form (same scriptPubKey).
 
 ### Read a PQ address
 
@@ -562,7 +576,7 @@ console.log(info.network);  // "NeuraiTest"
 // In PQ mode the device returns only the pubkey; the library derives the address.
 const addr = await device.getAddress(); // requires confirmation on device
 console.log(addr.type);       // "pq"
-console.log(addr.address);    // "tnc1p..."
+console.log(addr.address);    // "tpq1z..."
 console.log(addr.commitment); // 32-byte AuthScript commitment (hex)
 ```
 
@@ -596,7 +610,7 @@ const result = await device.signTransaction({
       txid: "abcd1234....",
       vout: 0,
       satoshis: 100000000,
-      scriptPubKey: "5120<32-byte commitment>", // the PQ address script (witness v1)
+      scriptPubKey: "5220<32-byte commitment>", // the PQ address script (strict v2; "5120…" for the old v1 address)
       type: "pq",
       // sighashAmount: 0,  // use 0 for asset-wrapped inputs
     },
@@ -627,8 +641,7 @@ const sighash = pqAuthScriptSighash({
   tx: result.txHex,
   inputIndex: 0,
   amount: 100000000,      // the prevout amount used for that input
-  witnessScript: "51",    // OP_TRUE (phase 1)
-  authType: 1,
+  witnessVersion: 2,      // a tpq1z… input; 1 (default) for the old tnc1p… address
 });
 const ok = ml_dsa44.verify(w.signature, sighash, w.pubkey); // verify(sig, msg, pub)
 ```
@@ -647,9 +660,9 @@ const h = strictAuthScriptSighash({ tx, inputIndex: 0, amount, witnessVersion: 2
 //          v3: authType 0x02 + compressed secp256k1 pubkey)
 ```
 
-The current firmware signs witness v1 only (`sign_tx`) and, with uNeurai >=
-0.2.0, strict ECDSA v3 inputs through `sign_psbt`; the strict sighash is here so
-hosts can verify or build strict spends (and for future firmware).
+Current firmware signs strict PQ v2 and generic v1 inputs through `sign_tx`
+(capability `sign_tx_pq_strict`; up to 0.2.7 v1 only) and, with uNeurai >=
+0.2.0, strict ECDSA v3 inputs through `sign_psbt`.
 
 [`examples/browser-test.html`](./examples/browser-test.html) demonstrates this
 full flow end-to-end (read PQ address → sign a test transaction → verify the
@@ -680,7 +693,7 @@ Suggested flow:
    `npx serve .` or `python3 -m http.server 8000`.
 3. Open `http://localhost:8000/examples/browser-test.html` in Chrome or Edge.
 4. Click `Conectar`, pick the port, and confirm on the device. The page shows the
-   derived `tnc1p…` address.
+   derived `tpq1z…` address (`tnc1p…` on firmware up to 0.2.7).
 5. Click `Firmar transacción de prueba` and confirm on the device. The page signs
    a fictitious transaction and shows `✓ Firma ML-DSA-44 VÁLIDA`.
 
@@ -802,8 +815,12 @@ these resolve to a `NetworkType` identifier:
 | mainnet | legacy | `xna` | 1900 | `N…` (P2PKH) | `xna-legacy` |
 | testnet | legacy | `xna-test` | 1 | `t…` (P2PKH) | `xna-legacy-test` |
 | testnet | ecdsa | `xna-test` | 1 | `tnq1r…` (strict ECDSA v3, `m/84'`) | `xna-test` |
-| mainnet | pq | `xna-pq` | 1900 | `nc1p…` (AuthScript v1) | `xna-authscript` |
-| testnet | pq | `xna-pq-test` | 1 | `tnc1p…` (AuthScript v1) | `xna-authscript-test` |
+| mainnet | pq | `xna-pq` | 1900 | `pq1z…` (strict PQ v2) | `xna-pq` |
+| testnet | pq | `xna-pq-test` | 1 | `tpq1z…` (strict PQ v2) | `xna-pq-test` |
+
+Up to firmware 0.2.7 the PQ address was the generic AuthScript v1 one of the
+same key (`nc1p…`/`tnc1p…`, neurai-key `xna-authscript[-test]`); the
+`NetworkType` names the device's ML-DSA-44 key, not one address family.
 
 `xna-legacy` / `xna-legacy-test` (coin type 0) remain available for the legacy
 coin-type-0 derivation and are unrelated to `key_type: "legacy"` (neurai-key 5
@@ -813,21 +830,24 @@ calls the mainnet one `xna-old-legacy`). Use
 ### Naming differences with `@neuraiproject/neurai-key` 5
 
 This package's `NetworkType` names predate neurai-key 5 and keep their meaning.
-Three of them are spelled like key-5 networks that mean something else:
+Two of them are spelled like key-5 networks that mean something else:
 
 | name | here | in neurai-key 5 |
 |---|---|---|
 | `xna` | Legacy P2PKH, coin type 1900 | strict ECDSA witness v3 (`nq1r…`) |
 | `xna-legacy` | Legacy P2PKH, coin type 0 | Legacy P2PKH, coin type 1900 |
-| `xna-pq` | AuthScript v1 with a PQ key (`nc1p…`) | strict PQ witness v2 (`pq1z…`) |
+
+`xna-pq` is the ML-DSA-44 key of the device; its address is strict PQ witness
+v2 (`pq1z…`), as in neurai-key 5 (up to 0.12 this package documented it as
+AuthScript v1, the address of firmware up to 0.2.7).
 
 - `getNetwork()` also accepts the key-5 names that are unambiguous here:
   `xna-old-legacy` (= `xna-legacy`), `xna-authscript` / `xna-authscript-test`
   (= `xna-pq` / `xna-pq-test`).
 - `fromNeuraiKeyNetwork(name)` translates a key-5 name with key-5 semantics
-  (`"xna-legacy"` → `"xna"`, …) and throws a descriptive error for the key-5
-  families the device flows do not produce (`xna`/`xna-test`: strict ECDSA,
-  `xna-pq`/`xna-pq-test`: strict PQ).
+  (`"xna-legacy"` → `"xna"`, `"xna-pq"` and `"xna-authscript"` → `"xna-pq"`,
+  …) and throws a descriptive error for `xna`/`xna-test` (strict ECDSA, signed
+  through `sign_psbt` with this package's `xna`/`xna-test`).
 - The DePIN identity key is `m/44'/1900'/100'/0/0` (`m/44'/1'/100'/0/0` on
   testnet). Its address is Legacy P2PKH by default, or strict ECDSA witness v3
   with `addressType: "strict_ecdsa"`.
@@ -901,9 +921,11 @@ using JSON messages. Supported commands:
 | `depin_session_end` | None (session-key gated) | 10s |
 
 `info` reports `key_type` (`"legacy"` | `"ecdsa"` | `"pq"`). In PQ mode, `get_address`
-returns only the public key plus `auth_type` / `witness_script` (the library
-derives the address) and signing uses `sign_tx` (raw transaction) instead of
-`sign_psbt`. `sign_tx` signs generic AuthScript v1 inputs only.
+returns the public key plus `auth_type` / `witness_script` / `witness_version`
+(the library derives the address and checks the reported one) and signing uses
+`sign_tx` (raw transaction) instead of `sign_psbt`. `sign_tx` signs strict PQ v2
+and generic AuthScript v1 inputs by their `script_pub_key` on firmware with the
+`sign_tx_pq_strict` capability, v1 inputs only before.
 
 While the device is **locked** (encrypted seed stored, PIN pending) or
 **unconfigured** (no seed), the firmware rejects every command except
@@ -925,7 +947,7 @@ Main class for device interaction.
 | `setupSeed({ mnemonic, network, keyType })` | Provision an unconfigured device with a host-held seed (owner approves on device, then sets the PIN there) |
 | `waitUntilReady(opts?)` | Poll until the device is operational (after `setupSeed` PIN entry or unlock) |
 | `getInfo()` | Get device info incl. `key_type` (**requires confirmation** on consent-model firmware) |
-| `getAddress()` | Get address + pubkey (requires confirmation); derives the address from the pubkey + mode (legacy or PQ) |
+| `getAddress()` | Get address + pubkey (requires confirmation); derives the address from the pubkey + mode and checks the reported one |
 | `getBip32Pubkey()` | Get account xpub (requires confirmation) |
 | `signPsbt(base64)` | Sign a PSBT (requires confirmation) |
 | `signPsbt(base64, display?)` | Sign a PSBT and optionally send display metadata |
@@ -934,6 +956,8 @@ Main class for device interaction.
 | `getDepinPqSupport()` and the `depinPq*` / `*Kem*` methods | DePIN PQ mode; see [the PQ mode](#depin-messaging-in-the-pq-mode-rpc-7-envelope-format-4) |
 | `signTransaction(opts)` | Build + sign + finalize in one call; auto-routes legacy (PSBT) vs PQ (`sign_tx`) by device mode |
 | `signPqTransaction(opts)` | Spend from a PQ address: build raw tx + sign via `sign_tx` (used internally by `signTransaction` in PQ mode) |
+| `signPqRawTransaction(opts)` | Sign an unsigned raw tx built by the host via `sign_tx`; pings for `sign_tx_pq_strict` when an input is `5220…` |
+| `signsStrictPqInputs()` | Whether the firmware signs strict PQ v2 inputs (capability `sign_tx_pq_strict`) |
 
 ### Post-Quantum helpers
 
@@ -944,14 +968,16 @@ Main class for device interaction.
 | `getAddressFamily(addr)` | `"legacy"` \| `"authscript"` \| `"pq"` \| `"ecdsa"` |
 | `decodeAddress(addr)` | Decode any address (`{ type, family, witnessVersion, network, commitment \| hash, … }`) |
 | `encodeDestinationScript(addr)` | Output scriptPubKey for any supported address |
-| `publicKeyToAddress(pubkeyHex, { network, keyType, witnessVersion? })` | Derive an address from a public key + mode (`ecdsa`: `nq1r…`/`tnq1r…`; `pq`: v1 `nc1p…` by default, `witnessVersion: 2` for `pq1z…`) |
-| `pqAddressFromPublicKey(pubkey, params)` | PQ address in the family of `params` (`getPQNetworkParams(network, 1 \| 2)`) |
+| `publicKeyToAddress(pubkeyHex, { network, keyType, witnessVersion? })` | Derive an address from a public key + mode (`ecdsa`: `nq1r…`/`tnq1r…`; `pq`: strict v2 `pq1z…` by default, `witnessVersion: 1` for `nc1p…`) |
+| `pqAddressFromPublicKey(pubkey, params)` | PQ address in the family of `params` (`getPQNetworkParams(network, 2 \| 1)`, 2 by default) |
 | `ecdsaAddressFromPublicKey(pubkey33, network)` | Strict ECDSA v3 address (`nq1r…`/`tnq1r…`) |
 | `authScriptCommitment(opts)` / `pqCommitment` / `ecdsaCommitment` | Versioned AuthScript commitments |
 | `normalizeDeviceAuthScriptAddress(addr)` | Re-encode a pre-0.2.0 firmware `nq1p…`/`tnq1p…` address as `nc1p…`/`tnc1p…` |
 | `resolveNetwork(network, keyType)` | Map the two axes to a `NetworkType` |
 | `fromNeuraiKeyNetwork(name)` | Translate a neurai-key 5 network name to a `NetworkType` |
-| `buildUnsignedPQTransaction(opts)` | Build the unsigned raw tx + per-input metadata for `sign_tx` (witness v1 prevouts only) |
+| `buildUnsignedPQTransaction(opts)` | Build the unsigned raw tx + per-input metadata for `sign_tx` (strict PQ v2 and v1 prevouts) |
+| `assertSignTxPrevoutScript(spk, index, strictPq?)` | Throw for a prevout `sign_tx` cannot sign (v3 always, v2 unless `strictPq`) |
+| `SIGN_TX_PQ_STRICT_CAPABILITY` | `"sign_tx_pq_strict"`, the `ping` capability of firmware that signs strict PQ v2 inputs |
 | `extractPQWitness(signedTxHex, index?)` | Decode the AuthScript witness (`authType`, `signature`, `pubkey`, `witnessScript`) |
 | `pqAuthScriptSighash(opts)` | Recompute the AuthScript sighash (to verify device signatures); witness v1 by default, `witnessVersion: 2 \| 3` for strict |
 | `strictAuthScriptSighash(opts)` | Strict v2 / v3 sighash (`… locktime \|\| witnessVersion \|\| authType \|\| hashType`) |
@@ -1057,6 +1083,31 @@ those strings. The reviewed firmware reads `amount` using ArduinoJson
 ArduinoJson parser was checked on the host up to MAX_MONEY; this does not replace
 an on-device signing and display check of the firmware installed on your ESP32.
 No global bigint JSON serializer is required.
+
+## Upgrading to 0.13.0
+
+The device's PQ address is strict PQ witness v2 (`pq1z…` / `tpq1z…`), the PQ
+wallet address of the node (`getnewaddress "" pq`) and of neurai-key `xna-pq`.
+NeuraiHW firmware up to 0.2.7 used the generic AuthScript v1 address of the
+same key (`tnc1p…`), which is a contract-style address; firmware 0.2.8 reports
+the strict one and still signs for the old one.
+
+- `getAddress()` reads `witness_version` (or, without it, the family of the
+  reported address) and checks the reported address against the pubkey: a
+  mismatch throws `The device reported …, but its public key gives …`.
+- `signPqRawTransaction` signs `5220…` inputs on firmware with the
+  `sign_tx_pq_strict` capability (it pings once to check) and refuses them
+  for older firmware, which would sign them as v1. `buildUnsignedPQTransaction`
+  takes `5220…` prevouts; `assertSignTxPrevoutScript` gains a `strictPq` flag.
+- **Breaking:** `publicKeyToAddress(pubkey, { keyType: "pq" })` and
+  `getPQNetworkParams(network)` default to strict v2. Pass `witnessVersion: 1`
+  / `getPQNetworkParams(network, 1)` for the old `nc1p…` address.
+- `fromNeuraiKeyNetwork("xna-pq" | "xna-pq-test")` returns `xna-pq` /
+  `xna-pq-test` instead of throwing.
+
+A wallet that stored the old `tnc1p…` address of a NeuraiHW PQ device must
+read the address again (coins at the old address stay spendable with firmware
+0.2.8).
 
 ## Upgrading to 0.12.0
 

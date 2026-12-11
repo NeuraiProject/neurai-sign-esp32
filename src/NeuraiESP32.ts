@@ -25,7 +25,9 @@ import { SerialConnection } from "./serial.js";
 import { Buffer } from "buffer";
 import { assertDeviceCanSignPSBT, buildPSBT, finalizeSignedPSBT } from "./psbt.js";
 import {
+  authScriptWitnessVersionOfScript,
   DEFAULT_WITNESS_SCRIPT_HEX,
+  decodeAddress,
   ecdsaAuthDescriptor,
   ecdsaCommitment,
   normalizeDeviceAuthScriptAddress,
@@ -37,6 +39,7 @@ import {
   assertSignTxPrevoutScript,
   buildUnsignedPQTransaction,
   parseSignedPQTransaction,
+  SIGN_TX_PQ_STRICT_CAPABILITY,
 } from "./pq-tx.js";
 import type {
   DeviceResponse,
@@ -78,6 +81,17 @@ import type {
   Network,
   NetworkType,
 } from "./types.js";
+
+/** Witness version of a v1 / v2 AuthScript address, or undefined. */
+function addressWitnessVersion(address: string | undefined): 1 | 2 | undefined {
+  if (!address) return undefined;
+  try {
+    const decoded = decodeAddress(address);
+    return decoded.type === "pq" && decoded.witnessVersion !== 3 ? decoded.witnessVersion : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export class NeuraiESP32 {
   private serial: INeuraiTransport;
@@ -285,9 +299,12 @@ export class NeuraiESP32 {
    *
    * PQ mode: the firmware sends `auth_type` / `witness_script` (snake_case);
    * they are read into `authType` / `witnessScript` (camelCase is accepted
-   * too). The address is the generic AuthScript v1 form (`nc1p…` /
-   * `tnc1p…`), or strict PQ v2 (`pq1z…`) if the device reports
-   * `witness_version: 2`.
+   * too). Current firmware reports `witness_version: 2`: the address is the
+   * strict PQ v2 form (`pq1z…` / `tpq1z…`), the PQ wallet address of the
+   * node. Firmware up to 0.2.7 reports no version and the generic AuthScript
+   * v1 form (`nc1p…` / `tnc1p…`) of the same key. Without a reported version
+   * it is taken from the reported address, and v1 otherwise. The address must
+   * match the public key.
    */
   async getAddress(): Promise<IAddressResponse> {
     const response = await this.serial.sendCommand(
@@ -312,7 +329,9 @@ export class NeuraiESP32 {
       const witnessScript =
         res.witnessScript ?? res.witness_script ?? DEFAULT_WITNESS_SCRIPT_HEX;
       const authType = res.authType ?? res.auth_type ?? 1;
-      const reportedVersion = res.witnessVersion ?? res.witness_version ?? 1;
+      const reportedAddress = res.address ? normalizeDeviceAuthScriptAddress(res.address) : undefined;
+      const reportedVersion =
+        res.witnessVersion ?? res.witness_version ?? addressWitnessVersion(reportedAddress) ?? 1;
       if (authType !== 1) {
         throw new Error(`Unsupported PQ auth type ${authType} reported by the device`);
       }
@@ -325,9 +344,11 @@ export class NeuraiESP32 {
       res.witnessVersion = witnessVersion;
       res.commitment = pqCommitment(res.pubkey, witnessScript, witnessVersion).toString("hex");
       res.authDescriptor = pqAuthDescriptor(res.pubkey).toString("hex");
-      res.address = res.address
-        ? normalizeDeviceAuthScriptAddress(res.address)
-        : publicKeyToAddress(res.pubkey, { network, keyType, witnessScript, witnessVersion });
+      const derived = publicKeyToAddress(res.pubkey, { network, keyType, witnessScript, witnessVersion });
+      if (reportedAddress && reportedAddress !== derived) {
+        throw new Error(`The device reported ${reportedAddress}, but its public key gives ${derived}`);
+      }
+      res.address = derived;
     } else if (keyType === "ecdsa") {
       const derived = publicKeyToAddress(res.pubkey, { network, keyType });
       if (res.address && res.address !== derived) {
@@ -1026,8 +1047,8 @@ export class NeuraiESP32 {
   /**
    * Sign a transaction that spends from the device's PQ (AuthScript) address.
    *
-   * Builds an unsigned raw transaction (PSBT cannot carry ML-DSA-44 / witness v1
-   * AuthScript), sends it with per-input metadata via the `sign_tx` action, and
+   * Builds an unsigned raw transaction (PSBT cannot carry ML-DSA-44 /
+   * AuthScript inputs), sends it with per-input metadata via the `sign_tx` action, and
    * returns the fully-signed transaction the device produces. The timeout window
    * resets on each `processing` heartbeat (ML-DSA signing is slow).
    * Change defaults to the device's own single address.
@@ -1068,16 +1089,24 @@ export class NeuraiESP32 {
    * prevout `amount` (0 for asset-wrapped inputs) and optionally the prevout
    * `script_pub_key` for verification.
    *
-   * The firmware signs generic AuthScript v1 inputs (`nc1p…`); inputs whose
-   * `script_pub_key` is a strict v2 / v3 program are rejected before anything
-   * is sent, as are version-3 transactions.
+   * Firmware with the `sign_tx_pq_strict` capability signs each input by its
+   * `script_pub_key`: strict PQ v2 (`pq1z…`, the device's address) or generic
+   * AuthScript v1 (`nc1p…`, the address of the same key on firmware up to
+   * 0.2.7). Inputs without `script_pub_key` are signed for the device's own
+   * address. Strict PQ v2 inputs are rejected before anything is sent when
+   * the firmware lacks the capability (it would sign them as v1), strict ECDSA
+   * v3 inputs always, and version-3 transactions too.
    */
   async signPqRawTransaction(options: {
     txHex: string;
     inputs: { index: number; amount: RawAmount; script_pub_key?: string }[];
     display?: ISigningDisplayMetadata;
   }): Promise<ISignResult> {
-    options.inputs.forEach((input) => assertSignTxPrevoutScript(input.script_pub_key, input.index));
+    const hasStrictPq = options.inputs.some(
+      (input) => !!input.script_pub_key && authScriptWitnessVersionOfScript(input.script_pub_key) === 2
+    );
+    const strictPq = hasStrictPq && (await this.signsStrictPqInputs());
+    options.inputs.forEach((input) => assertSignTxPrevoutScript(input.script_pub_key, input.index, strictPq));
     const txVersion = Buffer.from(options.txHex.slice(0, 8), "hex");
     if (txVersion.length === 4 && txVersion.readInt32LE(0) === 3) {
       throw new Error("Transaction version 3 (NIP-014 reference inputs) is not supported");
@@ -1107,6 +1136,22 @@ export class NeuraiESP32 {
       txId,
       signedInputs: signed.signed_inputs,
     };
+  }
+
+  /**
+   * Whether the firmware signs strict PQ witness v2 (`pq1z…`) inputs with the
+   * strict sighash: it advertises {@link SIGN_TX_PQ_STRICT_CAPABILITY}.
+   * Firmware up to 0.2.7 signs every PQ input as generic AuthScript v1, and
+   * firmware too old to know `ping` gives `false`.
+   */
+  async signsStrictPqInputs(): Promise<boolean> {
+    if (this.pingInfo?.capabilities?.includes(SIGN_TX_PQ_STRICT_CAPABILITY)) return true;
+    try {
+      const ping = await this.ping();
+      return (ping.capabilities ?? []).includes(SIGN_TX_PQ_STRICT_CAPABILITY);
+    } catch {
+      return false;
+    }
   }
 
   private assertSuccess(response: DeviceResponse): void {

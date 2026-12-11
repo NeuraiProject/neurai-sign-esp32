@@ -22,10 +22,13 @@
  *   scriptPubKey    = OP_n (0x50 + witnessVersion) || 0x20 || commitment
  *   address         = bech32m(hrp, witnessVersion, commitment)
  *
- * The device's PQ mode uses the generic family (witness v1, authType 0x01,
- * witnessScript OP_TRUE): `nc1p…` / `tnc1p…`. Up to 0.6.x those addresses were
- * encoded as `nq1p…` / `tnq1p…`, which the node now rejects (`nq` / `tnq`
- * belong to the strict ECDSA family); the scriptPubKey is unchanged.
+ * The device's PQ address is strict PQ witness v2 (`pq1z…` / `tpq1z…`), the
+ * node wallet's PQ address. NeuraiHW firmware up to 0.2.7 used the generic
+ * family with the same key (witness v1, authType 0x01, witnessScript
+ * OP_TRUE): `nc1p…` / `tnc1p…`, a contract (script) address the device can
+ * still sign for. Up to 0.6.x of this package those v1 addresses were encoded
+ * as `nq1p…` / `tnq1p…`, which the node now rejects (`nq` / `tnq` belong to
+ * the strict ECDSA family); the scriptPubKey is unchanged.
  *
  * See docs/pq-protocol-design.md.
  */
@@ -204,9 +207,9 @@ export function authScriptAddressFromProgram(
 
 /**
  * Encode a PQ address (bech32m) from a raw ML-DSA-44 public key. The family
- * follows `params`: {@link neuraiPQTestnet}-style params (default of
- * `getPQNetworkParams`) give the generic v1 address (`tnc1p…`), the strict
- * params give `tpq1z…`. The commitment lead byte is `params.witnessVersion`.
+ * follows `params`: the strict params (default of `getPQNetworkParams`) give
+ * `tpq1z…`, {@link neuraiPQTestnet}-style params the generic v1 address
+ * (`tnc1p…`). The commitment lead byte is `params.witnessVersion`.
  */
 export function pqAddressFromPublicKey(
   pqPubkey: Buffer | Uint8Array | string,
@@ -451,9 +454,10 @@ export function encodeDestinationScript(address: string): Buffer {
  * - legacy: base58check(versionByte || HASH160(compressed secp256k1 pubkey))
  * - ecdsa:  strict ECDSA witness v3 `nq1r…` / `tnq1r…` of a compressed
  *           secp256k1 pubkey (see ecdsaAddressFromPublicKey)
- * - pq:     AuthScript bech32m address (see pqAddressFromPublicKey) — generic
- *           v1 `nc1p…` / `tnc1p…` by default, strict v2 `pq1z…` with
- *           `witnessVersion: 2` (witnessScript must then stay "51").
+ * - pq:     AuthScript bech32m address (see pqAddressFromPublicKey) — strict
+ *           PQ v2 `pq1z…` / `tpq1z…` by default (witnessScript must then stay
+ *           "51"), the generic v1 `nc1p…` / `tnc1p…` of firmware up to 0.2.7
+ *           with `witnessVersion: 1`.
  */
 export function publicKeyToAddress(
   pubkeyHex: string,
@@ -463,7 +467,7 @@ export function publicKeyToAddress(
   if (opts.keyType === "pq") {
     return pqAddressFromPublicKey(
       pubkey,
-      getPQNetworkParams(opts.network, opts.witnessVersion ?? 1),
+      getPQNetworkParams(opts.network, opts.witnessVersion ?? 2),
       opts.witnessScript ?? DEFAULT_WITNESS_SCRIPT_HEX
     );
   }

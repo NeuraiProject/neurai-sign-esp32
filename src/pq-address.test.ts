@@ -63,17 +63,19 @@ describe("PQ address derivation (firmware oracle vector)", () => {
     );
   });
 
-  it("derives the testnet address from the public key", () => {
+  it("derives the v1 address of firmware up to 0.2.7 from the public key", () => {
     expect(
       publicKeyToAddress(ORACLE_PQ_PUBKEY_HEX, {
         network: "testnet",
         keyType: "pq",
+        witnessVersion: 1,
       })
     ).toBe(ORACLE_PQ_ADDRESS_TESTNET);
     expect(
       publicKeyToAddress(ORACLE_PQ_PUBKEY_HEX, {
         network: "mainnet",
         keyType: "pq",
+        witnessVersion: 1,
       })
     ).toBe(ORACLE_PQ_ADDRESS_MAINNET);
   });
@@ -88,6 +90,10 @@ describe("PQ address derivation (firmware oracle vector)", () => {
     expect(
       publicKeyToAddress(ORACLE_PQ_PUBKEY_HEX, { network: "testnet", keyType: "pq", witnessVersion: 2 })
     ).toBe(ORACLE_PQ_V2_ADDRESS_TESTNET);
+    // Strict PQ v2 is the default PQ address.
+    expect(publicKeyToAddress(ORACLE_PQ_PUBKEY_HEX, { network: "testnet", keyType: "pq" })).toBe(
+      ORACLE_PQ_V2_ADDRESS_TESTNET
+    );
   });
 
   it("builds a 21-byte PQ auth descriptor (0x01 || hash160)", () => {
@@ -100,7 +106,8 @@ describe("PQ address derivation (firmware oracle vector)", () => {
 describe("address families (regtest node vectors)", () => {
   it("derives the node's v1 and v2 addresses of a PQ key", () => {
     expect(pqAddressFromPublicKey(NODE_PQ_PUBKEY_HEX, neuraiPQTestnet)).toBe(NODE_PQ_V1_ADDRESS);
-    expect(pqAddressFromPublicKey(NODE_PQ_PUBKEY_HEX, getPQNetworkParams("mainnet"))).toBe(NODE_PQ_V1_MAINNET);
+    expect(pqAddressFromPublicKey(NODE_PQ_PUBKEY_HEX, getPQNetworkParams("mainnet", 1))).toBe(NODE_PQ_V1_MAINNET);
+    expect(pqAddressFromPublicKey(NODE_PQ_PUBKEY_HEX, getPQNetworkParams("testnet"))).toBe(NODE_PQ_V2_ADDRESS);
     expect(pqAddressFromPublicKey(NODE_PQ_PUBKEY_HEX, getPQNetworkParams("testnet", 2))).toBe(NODE_PQ_V2_ADDRESS);
     expect(pqAddressFromPublicKey(NODE_PQ_PUBKEY_HEX, getPQNetworkParams("mainnet", 2))).toBe(NODE_PQ_V2_MAINNET);
   });

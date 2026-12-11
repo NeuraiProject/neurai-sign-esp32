@@ -1,13 +1,16 @@
 /**
  * Raw-transaction builder for the Post-Quantum (ML-DSA-44 / AuthScript) signing
- * path. PSBT cannot represent AuthScript witness v1 inputs, so spending from PQ
- * addresses uses an unsigned raw transaction + per-input metadata sent to the
- * device via the `sign_tx` action. See docs/pq-protocol-design.md §4.
+ * path. PSBT cannot represent AuthScript inputs, so spending from PQ addresses
+ * uses an unsigned raw transaction + per-input metadata sent to the device via
+ * the `sign_tx` action. See docs/pq-protocol-design.md §4.
  *
- * The firmware signs these inputs as generic AuthScript witness v1 (`nc1p…` /
- * `tnc1p…`, scriptPubKey `5120<C>`). Strict PQ v2 (`pq1z…`) and strict ECDSA v3
- * (`nq1r…`) prevouts need a different sighash, so they are rejected here
- * instead of producing a signature the node refuses. Outputs may pay to any
+ * The device's PQ wallet address is strict PQ witness v2 (`pq1z…` / `tpq1z…`,
+ * scriptPubKey `5220<C>`) on firmware with the `sign_tx_pq_strict`
+ * capability, which signs each input by its `script_pub_key`: v2 with the
+ * strict sighash, generic AuthScript v1 (`nc1p…` / `tnc1p…`, `5120<C>`, the
+ * address of the same key older firmware used) with the v1 one. Older
+ * firmware signs every input as v1, so v2 inputs are refused for it; strict
+ * ECDSA v3 (`nq1r…`) prevouts are never PQ inputs. Outputs may pay to any
  * address type.
  */
 
@@ -20,6 +23,12 @@ import type { IPQUTXO, ITxOutput } from "./types.js";
 /** Phase-1 payload limits (docs §4). */
 export const MAX_PQ_INPUTS = 4;
 export const MAX_OUTPUTS = 16;
+
+/**
+ * `ping` capability of firmware that signs strict PQ witness v2 inputs
+ * (`pq1z…`) with the strict sighash, its PQ wallet address since 0.2.8.
+ */
+export const SIGN_TX_PQ_STRICT_CAPABILITY = "sign_tx_pq_strict";
 
 const DEFAULT_FEE_RATE = 1024;
 const TX_OVERHEAD = 10;
@@ -54,17 +63,27 @@ export interface IUnsignedPQTx {
 }
 
 /**
- * Throw if a prevout scriptPubKey is a strict AuthScript program (OP_2 / OP_3):
- * `sign_tx` signs witness v1 only. Unknown or empty scripts pass (the device
+ * Throw if `sign_tx` cannot sign a prevout scriptPubKey: a strict ECDSA v3
+ * program (OP_3) never, a strict PQ v2 one (OP_2) unless `strictPq` (firmware
+ * with the `sign_tx_pq_strict` capability; older firmware signs every input as
+ * v1, a signature the node refuses). Unknown or empty scripts pass (the device
  * checks what it can); the old check-free behaviour is kept for them.
  */
-export function assertSignTxPrevoutScript(scriptPubKey: string | undefined, index: number): void {
+export function assertSignTxPrevoutScript(
+  scriptPubKey: string | undefined,
+  index: number,
+  strictPq = false
+): void {
   if (!scriptPubKey) return;
   const version = authScriptWitnessVersionOfScript(scriptPubKey);
-  if (version === 2 || version === 3) {
+  if (version === 3) {
     throw new Error(
-      `Input #${index} spends a strict AuthScript witness v${version} output ` +
-        `(${version === 2 ? "pq1z…" : "nq1r…"}); the NeuraiHW sign_tx flow signs witness v1 (nc1p…) inputs only`
+      `Input #${index} spends a strict ECDSA witness v3 output (nq1r…); the NeuraiHW sign_tx flow signs PQ inputs only`
+    );
+  }
+  if (version === 2 && !strictPq) {
+    throw new Error(
+      `Input #${index} spends a strict PQ witness v2 output (pq1z…), which this firmware signs as v1: update the NeuraiHW firmware`
     );
   }
 }
@@ -94,7 +113,8 @@ export function buildUnsignedPQTransaction(
     throw new Error(`Too many outputs (${outputs.length}); max ${MAX_OUTPUTS - 1} plus change in phase 1.`);
   }
 
-  utxos.forEach((utxo, index) => assertSignTxPrevoutScript(utxo.scriptPubKey, index));
+  // The builder takes both PQ families; signPqRawTransaction checks the device can sign v2.
+  utxos.forEach((utxo, index) => assertSignTxPrevoutScript(utxo.scriptPubKey, index, true));
 
   const tx = new bitcoin.Transaction();
   tx.version = options.version ?? 2;

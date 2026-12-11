@@ -108,6 +108,7 @@ export {
   assertSignTxPrevoutScript,
   MAX_PQ_INPUTS,
   MAX_OUTPUTS,
+  SIGN_TX_PQ_STRICT_CAPABILITY,
 } from "./pq-tx.js";
 export type {
   IPQSignInput,

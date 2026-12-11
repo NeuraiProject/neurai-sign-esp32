@@ -174,9 +174,10 @@ export interface IAddressResponse {
   type?: KeyType;
   /**
    * Neurai address. In PQ mode the device returns only `pubkey`; the library
-   * derives this address from the pubkey + mode and fills it in (generic
-   * AuthScript v1 `nc1p…` / `tnc1p…`, or strict `pq1z…` / `tpq1z…` when the
-   * device reports witness version 2).
+   * derives this address from the pubkey + mode and fills it in: strict PQ
+   * v2 `pq1z…` / `tpq1z…` when the device reports witness version 2 (current
+   * firmware), generic AuthScript v1 `nc1p…` / `tnc1p…` on firmware up to
+   * 0.2.7. An address the device reports must match its pubkey.
    */
   address: string;
   /** Compressed secp256k1 pubkey (33B, legacy/ecdsa) or raw ML-DSA-44 pubkey (1312B, PQ), hex. */
@@ -221,9 +222,11 @@ export interface IPQUTXO {
   /** Prevout value in satoshis. */
   satoshis: RawAmount;
   /**
-   * Prevout scriptPubKey hex: generic AuthScript v1 "5120<commitment>" (the
-   * device's `nc1p…` / `tnc1p…` address, optionally asset-wrapped). Strict
-   * v2 / v3 prevouts ("5220…" / "5320…") are rejected: `sign_tx` signs v1 only.
+   * Prevout scriptPubKey hex, optionally asset-wrapped: strict PQ v2
+   * "5220<commitment>" (the device's `pq1z…` / `tpq1z…` address; needs
+   * firmware with the `sign_tx_pq_strict` capability) or generic AuthScript
+   * v1 "5120<commitment>" (its `nc1p…` / `tnc1p…` address up to firmware
+   * 0.2.7). Strict ECDSA v3 prevouts ("5320…") are rejected.
    */
   scriptPubKey: string;
   type: "pq";
@@ -630,11 +633,13 @@ export type KeyType = "legacy" | "ecdsa" | "pq";
  * | `xna`             | Legacy P2PKH, m/44'/1900'      | `xna-legacy`               |
  * | `xna-test`        | Legacy P2PKH, m/44'/1'         | `xna-legacy-test`          |
  * | `xna-legacy`      | Legacy P2PKH, m/44'/0'         | `xna-old-legacy`           |
- * | `xna-pq`          | AuthScript v1 + PQ key (nc1p)  | `xna-authscript`           |
- * | `xna-pq-test`     | AuthScript v1 + PQ key (tnc1p) | `xna-authscript-test`      |
+ * | `xna-pq`          | ML-DSA-44 key (pq1z / nc1p)    | `xna-pq`, `xna-authscript` |
+ * | `xna-pq-test`     | ML-DSA-44 key (tpq1z / tnc1p)  | `xna-pq-test`, `xna-authscript-test` |
  *
- * (key-5 `xna` is strict ECDSA v3 and key-5 `xna-pq` is strict PQ v2.) Use
- * `fromNeuraiKeyNetwork()` to translate a key-5 name.
+ * (key-5 `xna` is strict ECDSA v3.) The PQ address is strict PQ witness v2
+ * (`pq1z…`); firmware up to 0.2.7 used the generic AuthScript v1 address
+ * (`nc1p…`) of the same key. Use `fromNeuraiKeyNetwork()` to translate a
+ * key-5 name.
  */
 export type NetworkType =
   | "xna"

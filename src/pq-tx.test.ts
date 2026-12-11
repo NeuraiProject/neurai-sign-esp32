@@ -3,6 +3,7 @@ import { Buffer } from "buffer";
 import * as bitcoin from "bitcoinjs-lib";
 import {
   MAX_PQ_INPUTS,
+  assertSignTxPrevoutScript,
   buildUnsignedPQTransaction,
   parseSignedPQTransaction,
 } from "./pq-tx.js";
@@ -94,17 +95,16 @@ describe("buildUnsignedPQTransaction", () => {
     expect(Buffer.from(tx.outs[2].script).toString("hex")).toMatch(/^76a914/);
   });
 
-  it("rejects strict v2 / v3 prevouts (sign_tx signs witness v1 only)", () => {
-    for (const [spk, version] of [[NODE_PQ_V2_SPK, 2], [NODE_EC_V3_SPK, 3]] as const) {
-      expect(() =>
-        buildUnsignedPQTransaction({
-          utxos: [utxo({ scriptPubKey: spk })],
-          outputs: [{ address: ORACLE_PQ_ADDRESS_TESTNET, value: 100_000 }],
-          changeAddress: ORACLE_PQ_ADDRESS_TESTNET,
-          feeRate: 1,
-        })
-      ).toThrow(new RegExp(`witness v${version} output`));
-    }
+  it("takes strict PQ v2 and v1 prevouts and rejects strict ECDSA v3 ones", () => {
+    const build = (scriptPubKey: string) => () =>
+      buildUnsignedPQTransaction({
+        utxos: [utxo({ scriptPubKey }), utxo({ txid: "b".repeat(64) })],
+        outputs: [{ address: ORACLE_PQ_ADDRESS_TESTNET, value: 100_000 }],
+        changeAddress: NODE_PQ_V2_ADDRESS,
+        feeRate: 1,
+      });
+    expect(build(NODE_PQ_V2_SPK)).not.toThrow();
+    expect(build(NODE_EC_V3_SPK)).toThrow(/witness v3 output/);
     // An asset-wrapped v1 prevout is accepted.
     expect(() =>
       buildUnsignedPQTransaction({
@@ -114,6 +114,14 @@ describe("buildUnsignedPQTransaction", () => {
         feeRate: 1,
       })
     ).not.toThrow();
+  });
+
+  it("lets sign_tx take strict PQ v2 prevouts only from firmware that signs them", () => {
+    expect(() => assertSignTxPrevoutScript(NODE_PQ_V2_SPK, 0)).toThrow(/update the NeuraiHW firmware/);
+    expect(() => assertSignTxPrevoutScript(NODE_PQ_V2_SPK, 0, true)).not.toThrow();
+    expect(() => assertSignTxPrevoutScript(NODE_EC_V3_SPK, 1, true)).toThrow(/Input #1 .*witness v3/);
+    expect(() => assertSignTxPrevoutScript(PQ_SCRIPT, 0)).not.toThrow();
+    expect(() => assertSignTxPrevoutScript(undefined, 0)).not.toThrow();
   });
 
   it("rejects the old tnq1p… destination encoding", () => {

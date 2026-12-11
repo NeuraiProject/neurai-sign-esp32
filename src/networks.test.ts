@@ -36,10 +36,11 @@ describe("neurai-key 5 network names", () => {
     expect(fromNeuraiKeyNetwork("xna-old-legacy")).toBe("xna-legacy");
     expect(fromNeuraiKeyNetwork("xna-authscript")).toBe("xna-pq");
     expect(fromNeuraiKeyNetwork("xna-authscript-test")).toBe("xna-pq-test");
+    // Strict PQ v2 is the device's PQ address; v1 (xna-authscript) its old one.
+    expect(fromNeuraiKeyNetwork("xna-pq")).toBe("xna-pq");
+    expect(fromNeuraiKeyNetwork("xna-pq-test")).toBe("xna-pq-test");
     expect(() => fromNeuraiKeyNetwork("xna")).toThrow(/strict ECDSA witness v3/);
     expect(() => fromNeuraiKeyNetwork("xna-test")).toThrow(/strict ECDSA witness v3/);
-    expect(() => fromNeuraiKeyNetwork("xna-pq")).toThrow(/strict PQ witness v2/);
-    expect(() => fromNeuraiKeyNetwork("xna-pq-test")).toThrow(/strict PQ witness v2/);
     expect(() => fromNeuraiKeyNetwork("btc")).toThrow(/Unknown/);
   });
 });
@@ -55,10 +56,11 @@ describe("AuthScript families", () => {
     expect(authScriptFamilyByVersion(0)).toBeUndefined();
   });
 
-  it("keeps the device PQ params on the generic v1 family", () => {
-    expect(getPQNetworkParams("mainnet")).toMatchObject({ hrp: "nc", witnessVersion: 1, coinType: 1900 });
-    expect(getPQNetworkParams("testnet")).toMatchObject({ hrp: "tnc", witnessVersion: 1, coinType: 1 });
-    expect(getPQNetworkParams("testnet", 2)).toMatchObject({ hrp: "tpq", witnessVersion: 2, coinType: 1 });
+  it("gives the strict PQ v2 params by default and the generic v1 ones on request", () => {
+    expect(getPQNetworkParams("mainnet")).toMatchObject({ hrp: "pq", witnessVersion: 2, coinType: 1900 });
+    expect(getPQNetworkParams("testnet")).toMatchObject({ hrp: "tpq", witnessVersion: 2, coinType: 1 });
+    expect(getPQNetworkParams("mainnet", 1)).toMatchObject({ hrp: "nc", witnessVersion: 1, coinType: 1900 });
+    expect(getPQNetworkParams("testnet", 1)).toMatchObject({ hrp: "tnc", witnessVersion: 1, coinType: 1 });
     expect(neuraiPQMainnet.hrp).toBe("nc");
   });
 });

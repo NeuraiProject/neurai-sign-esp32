@@ -36,8 +36,8 @@ function deviceWith(replies: DeviceResponse[]) {
 const PQ_PATH = "m_pq/100'/1'/0'/0'/0'";
 
 describe("getAddress (PQ mode)", () => {
-  it("reads the firmware's snake_case fields and derives the tnc1p… address", async () => {
-    // Exactly what NeuraiHW Protocol.cpp handleGetAddress sends in PQ mode.
+  it("reads the snake_case fields of firmware up to 0.2.7 and derives its tnc1p… address", async () => {
+    // What NeuraiHW Protocol.cpp handleGetAddress sent in PQ mode up to 0.2.7.
     const { device } = deviceWith([
       {
         status: "success",
@@ -102,6 +102,33 @@ describe("getAddress (PQ mode)", () => {
     const res = await device.getAddress();
     expect(res.address).toBe(ORACLE_PQ_V2_ADDRESS_TESTNET);
     expect(res.commitment).toBe(ORACLE_PQ_V2_COMMITMENT_HEX);
+  });
+
+  it("checks the tpq1z… address current firmware reports against its pubkey", async () => {
+    // What NeuraiHW Protocol.cpp handleGetAddress sends in PQ mode since 0.2.8.
+    const reply = {
+      status: "success",
+      type: "pq",
+      address: ORACLE_PQ_V2_ADDRESS_TESTNET,
+      pubkey: ORACLE_PQ_PUBKEY_HEX,
+      path: PQ_PATH,
+      auth_type: 1,
+      witness_script: "51",
+      witness_version: 2,
+    } as DeviceResponse;
+    const res = await deviceWith([reply]).device.getAddress();
+    expect(res.address).toBe(ORACLE_PQ_V2_ADDRESS_TESTNET);
+    expect(res.witnessVersion).toBe(2);
+
+    // Without witness_version the version comes from the reported address.
+    const { witness_version: _omit, ...noVersion } = reply as unknown as Record<string, unknown>;
+    const inferred = await deviceWith([noVersion as DeviceResponse]).device.getAddress();
+    expect(inferred.address).toBe(ORACLE_PQ_V2_ADDRESS_TESTNET);
+    expect(inferred.commitment).toBe(ORACLE_PQ_V2_COMMITMENT_HEX);
+
+    // An address of another family (or key) is refused.
+    const wrong = deviceWith([{ ...reply, address: ORACLE_PQ_ADDRESS_TESTNET } as DeviceResponse]).device;
+    await expect(wrong.getAddress()).rejects.toThrow(/its public key gives tpq1z/);
   });
 
   it("rejects an unknown auth type", async () => {
@@ -219,5 +246,52 @@ describe("signPqRawTransaction", () => {
       })
     ).rejects.toThrow(/witness v3 output/);
     expect(sent).toHaveLength(0);
+  });
+
+  const V2_INPUT = { index: 0, amount: 1, script_pub_key: "5220" + ORACLE_PQ_V2_COMMITMENT_HEX };
+
+  it("refuses strict PQ v2 prevouts when the firmware lacks sign_tx_pq_strict", async () => {
+    const { device, sent } = deviceWith([
+      { status: "success", capabilities: ["sign_tx", "depin_pq_v1"] } as DeviceResponse,
+    ]);
+    await expect(
+      device.signPqRawTransaction({ txHex: "02000000000000000000", inputs: [V2_INPUT] })
+    ).rejects.toThrow(/update the NeuraiHW firmware/);
+    expect(sent.map((c) => c.action)).toEqual(["ping"]);
+  });
+
+  it("refuses them too when the firmware does not know ping", async () => {
+    const { device, sent } = deviceWith([{ status: "error", message: "Unknown action" } as DeviceResponse]);
+    await expect(
+      device.signPqRawTransaction({ txHex: "02000000000000000000", inputs: [V2_INPUT] })
+    ).rejects.toThrow(/update the NeuraiHW firmware/);
+    expect(sent.map((c) => c.action)).toEqual(["ping"]);
+  });
+
+  it("sends strict PQ v2 and v1 prevouts to firmware with sign_tx_pq_strict", async () => {
+    const v1Input = { index: 1, amount: 2, script_pub_key: "5120" + ORACLE_PQ_COMMITMENT_HEX };
+    const { device, sent } = deviceWith([
+      { status: "success", capabilities: ["sign_tx", "sign_tx_pq_strict"] } as DeviceResponse,
+      { status: "error", message: "stop here" } as DeviceResponse,
+    ]);
+    await expect(
+      device.signPqRawTransaction({ txHex: "02000000000000000000", inputs: [V2_INPUT, v1Input] })
+    ).rejects.toThrow(/stop here/);
+    expect(sent.map((c) => c.action)).toEqual(["ping", "sign_tx"]);
+    expect((sent[1].inputs as { script_pub_key: string }[]).map((i) => i.script_pub_key)).toEqual([
+      V2_INPUT.script_pub_key,
+      v1Input.script_pub_key,
+    ]);
+  });
+
+  it("does not ping for v1-only inputs", async () => {
+    const { device, sent } = deviceWith([{ status: "error", message: "stop here" } as DeviceResponse]);
+    await expect(
+      device.signPqRawTransaction({
+        txHex: "02000000000000000000",
+        inputs: [{ index: 0, amount: 1, script_pub_key: "5120" + ORACLE_PQ_COMMITMENT_HEX }],
+      })
+    ).rejects.toThrow(/stop here/);
+    expect(sent.map((c) => c.action)).toEqual(["sign_tx"]);
   });
 });

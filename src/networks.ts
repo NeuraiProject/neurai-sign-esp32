@@ -71,8 +71,9 @@ export const neuraiLegacyTestnet: BjsNetwork = {
 
 // PQ networks reuse the base secp256k1 params (used only when a PQ flow needs a
 // bitcoinjs-lib Network for non-PQ outputs/change); PQ addresses themselves are
-// bech32m and encoded separately (see pq-address.ts). The `bech32` field is the
-// HRP of the family the device's PQ flow uses: generic AuthScript v1.
+// bech32m and encoded separately (see pq-address.ts), in the family the device
+// reports (strict PQ v2, or generic AuthScript v1 up to firmware 0.2.7). The
+// `bech32` field is not used for them.
 const neuraiPQMainnetBjs: BjsNetwork = { ...neuraiMainnet, bech32: "nc" };
 const neuraiPQTestnetBjs: BjsNetwork = { ...neuraiTestnet, bech32: "tnc" };
 
@@ -96,7 +97,11 @@ const networkMap: Record<NetworkType, BjsNetwork> = {
  * |-------------------|--------------------------------|-------------------------------|
  * | `xna`             | Legacy P2PKH, coin type 1900   | strict ECDSA witness v3 (nq1r)|
  * | `xna-legacy`      | Legacy P2PKH, coin type 0      | Legacy P2PKH, coin type 1900  |
- * | `xna-pq`          | AuthScript v1 + PQ key (nc1p)  | strict PQ witness v2 (pq1z)   |
+ *
+ * This package's `xna-pq` / `xna-pq-test` name the device's ML-DSA-44 key, not
+ * one address family: its address is strict PQ witness v2 (`pq1z…`, neurai-key
+ * `xna-pq`), and generic AuthScript v1 (`nc1p…`, neurai-key `xna-authscript`)
+ * on firmware up to 0.2.7. Both neurai-key names map to it.
  */
 export type NeuraiKeyNetworkAlias =
   | "xna-old-legacy"
@@ -129,12 +134,14 @@ export function getNetwork(network: NetworkType | NeuraiKeyNetworkAlias): BjsNet
  *
  * - `xna-legacy` / `xna-legacy-test` → `xna` / `xna-test` (P2PKH, coin 1900 / 1)
  * - `xna-old-legacy` → `xna-legacy` (P2PKH, coin type 0)
+ * - `xna-pq` / `xna-pq-test` → `xna-pq` / `xna-pq-test` (strict PQ witness
+ *   v2, the device's PQ address)
  * - `xna-authscript` / `xna-authscript-test` → `xna-pq` / `xna-pq-test`
- *   (AuthScript v1, the device's PQ flow)
+ *   (generic AuthScript v1, the device's PQ address up to firmware 0.2.7)
  *
- * Throws for the key-5 families the NeuraiHW `sign_psbt` / `sign_tx` flows do
- * not produce: `xna` / `xna-test` (strict ECDSA witness v3) and `xna-pq` /
- * `xna-pq-test` (strict PQ witness v2). Sending TO those addresses works with
+ * Throws for `xna` / `xna-test` (strict ECDSA witness v3), which have no
+ * NeuraiHW network here: ECDSA devices sign through `sign_psbt` with
+ * `xna` / `xna-test` of this package. Sending TO those addresses works with
  * any network (see `encodeDestinationScript`).
  */
 export function fromNeuraiKeyNetwork(name: string): NetworkType {
@@ -145,8 +152,10 @@ export function fromNeuraiKeyNetwork(name: string): NetworkType {
       return "xna-test";
     case "xna-old-legacy":
       return "xna-legacy";
+    case "xna-pq":
     case "xna-authscript":
       return "xna-pq";
+    case "xna-pq-test":
     case "xna-authscript-test":
       return "xna-pq-test";
     case "xna":
@@ -154,13 +163,6 @@ export function fromNeuraiKeyNetwork(name: string): NetworkType {
       throw new Error(
         `neurai-key 5 network "${name}" is the strict ECDSA witness v3 family (nq1r… / tnq1r…); ` +
           'it has no NeuraiHW network here. For Legacy P2PKH use neurai-key "xna-legacy" (this package: "xna").'
-      );
-    case "xna-pq":
-    case "xna-pq-test":
-      throw new Error(
-        `neurai-key 5 network "${name}" is the strict PQ witness v2 family (pq1z… / tpq1z…), which the ` +
-          'NeuraiHW firmware does not sign yet. Its PQ flow is AuthScript v1: neurai-key "xna-authscript" ' +
-          '(this package: "xna-pq").'
       );
     default:
       throw new Error(`Unknown neurai-key network: ${name}`);
@@ -188,8 +190,9 @@ export interface AuthScriptFamilyParams {
  * encoding of witness v1.
  *
  * - `authscript`: generic AuthScript v1, `nc1p…` / `tnc1p…`, any authType and
- *   witnessScript (the NeuraiHW PQ flow: authType 0x01, witnessScript OP_TRUE).
- * - `pq`: strict PQ witness v2, `pq1z…` / `tpq1z…`.
+ *   witnessScript: contract addresses (and the NeuraiHW PQ address up to
+ *   firmware 0.2.7: authType 0x01, witnessScript OP_TRUE).
+ * - `pq`: strict PQ witness v2, `pq1z…` / `tpq1z…`: the PQ wallet address.
  * - `ecdsa`: strict ECDSA witness v3, `nq1r…` / `tnq1r…`.
  *
  * The strict families (v2/v3) are only active where the node activated them
@@ -234,9 +237,9 @@ export interface PQNetworkParams {
 }
 
 /**
- * Generic AuthScript v1 with a PQ key — the family the NeuraiHW firmware's PQ
- * mode uses (`nc1p…`). Up to 0.6.x the HRP was "nq" (`nq1p…`), which the node
- * now rejects; the scriptPubKey and commitment are unchanged.
+ * Generic AuthScript v1 with a PQ key (`nc1p…`): the NeuraiHW PQ address up to
+ * firmware 0.2.7. Up to 0.6.x of this package the HRP was "nq" (`nq1p…`),
+ * which the node now rejects; the scriptPubKey and commitment are unchanged.
  */
 export const neuraiPQMainnet: PQNetworkParams = {
   hrp: "nc",
@@ -252,7 +255,10 @@ export const neuraiPQTestnet: PQNetworkParams = {
   purpose: 100,
 };
 
-/** Strict PQ witness v2 (`pq1z…` / `tpq1z…`), neurai-key 5 `xna-pq`. */
+/**
+ * Strict PQ witness v2 (`pq1z…` / `tpq1z…`), neurai-key 5 `xna-pq`: the PQ
+ * wallet address of the node and of the NeuraiHW firmware.
+ */
 export const neuraiPQStrictMainnet: PQNetworkParams = {
   hrp: "pq",
   witnessVersion: 2,
@@ -283,10 +289,11 @@ export function resolveNetwork(network: Network, keyType: KeyType): NetworkType 
 }
 
 /**
- * PQ network params for a given public Network. `witnessVersion` 1 (default)
- * is the device's generic AuthScript flow (`nc1p…`); 2 is strict PQ (`pq1z…`).
+ * PQ network params for a given public Network. `witnessVersion` 2 (default)
+ * is strict PQ (`pq1z…`), the device's address; 1 is generic AuthScript
+ * (`nc1p…`), its address up to firmware 0.2.7.
  */
-export function getPQNetworkParams(network: Network, witnessVersion: 1 | 2 = 1): PQNetworkParams {
+export function getPQNetworkParams(network: Network, witnessVersion: 1 | 2 = 2): PQNetworkParams {
   if (witnessVersion === 2) {
     return network === "testnet" ? neuraiPQStrictTestnet : neuraiPQStrictMainnet;
   }
