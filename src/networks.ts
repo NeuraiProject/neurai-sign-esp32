@@ -270,9 +270,10 @@ export const neuraiPQStrictTestnet: PQNetworkParams = {
 /**
  * Resolve the (Network, KeyType) public axes to the internal NetworkType.
  *
- * `KeyType: "legacy"` maps to the standard secp256k1 networks (coin type
- * 1900/1). The coin-type-0 `xna-legacy*` networks are a separate concern and
- * are not produced here.
+ * `KeyType: "legacy"` and `"ecdsa"` map to the standard secp256k1 networks
+ * (coin type 1900/1): both sign with the same PSBT flow, and the address
+ * family (P2PKH or strict witness v3) comes from each script. The coin-type-0
+ * `xna-legacy*` networks are a separate concern and are not produced here.
  */
 export function resolveNetwork(network: Network, keyType: KeyType): NetworkType {
   if (keyType === "pq") {

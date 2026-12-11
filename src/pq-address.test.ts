@@ -115,6 +115,19 @@ describe("address families (regtest node vectors)", () => {
     expect(publicKeyToAddress(NODE_EC_PUBKEY_HEX, { network: "testnet", keyType: "legacy" })).toBe(
       NODE_EC_P2PKH
     );
+    expect(publicKeyToAddress(NODE_EC_PUBKEY_HEX, { network: "testnet", keyType: "ecdsa" })).toBe(
+      NODE_EC_V3_ADDRESS
+    );
+    expect(publicKeyToAddress(NODE_EC_PUBKEY_HEX, { network: "mainnet", keyType: "ecdsa" })).toBe(
+      NODE_EC_V3_MAINNET
+    );
+  });
+
+  it("refuses an uncompressed key for the strict ECDSA family", () => {
+    const uncompressed = "04" + "11".repeat(64);
+    expect(() => publicKeyToAddress(uncompressed, { network: "testnet", keyType: "ecdsa" })).toThrow(
+      /compressed/
+    );
   });
 
   it.each([

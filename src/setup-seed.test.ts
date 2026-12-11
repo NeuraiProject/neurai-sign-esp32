@@ -99,6 +99,46 @@ describe("setupSeed", () => {
     expect(sent).toHaveLength(0);
   });
 
+  it("sends key_type ecdsa on testnet", async () => {
+    const { transport, sent } = createMockTransport([
+      { status: "success", state: "pin_required" },
+    ]);
+    const device = new NeuraiESP32({ transport });
+
+    await device.setupSeed({ mnemonic: VALID_12, network: "testnet", keyType: "ecdsa" });
+
+    expect(sent[0]).toEqual({
+      action: "setup_seed",
+      mnemonic: VALID_12,
+      network: "testnet",
+      key_type: "ecdsa",
+    });
+  });
+
+  it("rejects ecdsa on mainnet without touching the device", async () => {
+    const { transport, sent } = createMockTransport([]);
+    const device = new NeuraiESP32({ transport });
+
+    await expect(
+      device.setupSeed({ mnemonic: VALID_12, network: "mainnet", keyType: "ecdsa" })
+    ).rejects.toThrow("ECDSA key type requires testnet");
+    expect(sent).toHaveLength(0);
+  });
+
+  it("rejects an unknown key type without touching the device", async () => {
+    const { transport, sent } = createMockTransport([]);
+    const device = new NeuraiESP32({ transport });
+
+    await expect(
+      device.setupSeed({
+        mnemonic: VALID_12,
+        network: "testnet",
+        keyType: "taproot" as unknown as "legacy",
+      })
+    ).rejects.toThrow("Key type must be");
+    expect(sent).toHaveLength(0);
+  });
+
   it("surfaces firmware errors (already configured, cancelled...)", async () => {
     const { transport } = createMockTransport([
       {

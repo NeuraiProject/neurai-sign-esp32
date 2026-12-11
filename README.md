@@ -34,6 +34,7 @@ This library supports:
 - **Post-Quantum addresses (ML-DSA-44 / AuthScript)** — send to and spend from `nc1p…`/`tnc1p…`
 - Sending to every Neurai address type: Legacy P2PKH, `nc1p…`, `pq1z…`, `nq1r…`
 - Strict ECDSA witness v3 (`nq1r…`) inputs through `sign_psbt` (firmware built with uNeurai >= 0.2.0)
+- Devices in ECDSA mode (`key_type: "ecdsa"`, testnet): HD wallet at `m/84'` with `tnq1r…` addresses
 
 Asset transfers use the same PSBT signing flow as XNA transfers. The transaction
 outputs are still signed from the raw unsigned transaction, while optional
@@ -469,7 +470,7 @@ if (state === "unconfigured") {
   const res = await device.setupSeed({
     mnemonic: "word1 word2 ... word12",  // 12 or 24 BIP39 words
     network: "testnet",                  // REQUIRED: "mainnet" | "testnet"
-    keyType: "pq",                       // REQUIRED: "pq" | "legacy" (pq = testnet-only)
+    keyType: "pq",                       // REQUIRED: "legacy" | "ecdsa" | "pq" (ecdsa/pq = testnet-only)
   });
   console.log(res.state);                // "pin_required"
 
@@ -498,16 +499,39 @@ Notes:
   plaintext — acceptable when this host generated the seed, but entering the
   words directly on the device remains the more private path.
 
+## ECDSA mode (strict witness v3)
+
+A device set up with `keyType: "ecdsa"` (testnet only, NeuraiHW firmware
+after 0.2.6) uses the same secp256k1 seed handling as `legacy`, but its keys live
+under `m/84'/<coin>'/0'/<change>/<index>` and its addresses are strict ECDSA
+witness v3 (`tnq1r…`; neurai-key 5 network `xna-test`):
+
+- `info.address` / `getAddress()` give the `tnq1r…` address of `m/84'/1'/0'/0/0`.
+  `getAddress()` checks it against the pubkey and fills `commitment` /
+  `authDescriptor`.
+- `getBip32Pubkey()` exports the `m/84'/1'/0'` account xpub, so a host can
+  derive the receive/change addresses itself (`ecdsaAddressFromPublicKey`).
+- Spending goes through `sign_psbt` like `legacy` (`NetworkType` `xna-test`):
+  the device signs each v3 input with the strict AuthScript sighash and the
+  library finalizes the witness `[0x02, sig, pubkey33, 0x51]`. Outputs to the
+  device's own `m/84'` keys are only shown as change when they pay its v3 (or
+  P2PKH) script.
+- `signMessage()` returns a strict AuthScript message signature (the node's
+  `StrictAuthScriptMessageHash` over the address commitment), base64, like
+  neurai-key 5 does for `xna-test` addresses.
+
 ## Post-Quantum (PQ / ML-DSA-44) support
 
 The device operates in one mode at a time, declared via `info` on two
 orthogonal axes:
 
 - **network**: `mainnet` / `testnet`
-- **key_type**: `legacy` (ECDSA/secp256k1 P2PKH) / `pq` (ML-DSA-44 AuthScript)
+- **key_type**: `legacy` (secp256k1 P2PKH, `m/44'`) / `ecdsa` (secp256k1
+  strict AuthScript witness v3, `m/84'`, testnet-only) / `pq` (ML-DSA-44
+  AuthScript, testnet-only)
 
 The library reads `info.key_type` and routes automatically — the same
-`getAddress()` / `signTransaction()` calls work in both modes. PQ uses the
+`getAddress()` / `signTransaction()` calls work in every mode. PQ uses the
 generic AuthScript witness-v1 format (`nc1p…` mainnet / `tnc1p…` testnet;
 authType `0x01`, witnessScript `OP_TRUE`), which cannot be represented in a
 PSBT, so spending from PQ uses a raw-transaction transport (`sign_tx`) under the
@@ -770,13 +794,14 @@ const rawTxHex = await rpc("getrawtransaction", [txid]);
 ## Networks
 
 The public model has two orthogonal axes: **network** (`mainnet`/`testnet`) and
-**key_type** (`legacy`/`pq`). The device declares both via `info`. Internally
+**key_type** (`legacy`/`ecdsa`/`pq`). The device declares both via `info`. Internally
 these resolve to a `NetworkType` identifier:
 
 | network | key_type | Internal `NetworkType` | Coin type | Address prefix | neurai-key 5 name |
 |---|---|---|---|---|---|
 | mainnet | legacy | `xna` | 1900 | `N…` (P2PKH) | `xna-legacy` |
 | testnet | legacy | `xna-test` | 1 | `t…` (P2PKH) | `xna-legacy-test` |
+| testnet | ecdsa | `xna-test` | 1 | `tnq1r…` (strict ECDSA v3, `m/84'`) | `xna-test` |
 | mainnet | pq | `xna-pq` | 1900 | `nc1p…` (AuthScript v1) | `xna-authscript` |
 | testnet | pq | `xna-pq-test` | 1 | `tnc1p…` (AuthScript v1) | `xna-authscript-test` |
 
@@ -875,7 +900,7 @@ using JSON messages. Supported commands:
 | `depin_session_status` | None (session-key gated) | 10s |
 | `depin_session_end` | None (session-key gated) | 10s |
 
-`info` reports `key_type` (`"legacy"` | `"pq"`). In PQ mode, `get_address`
+`info` reports `key_type` (`"legacy"` | `"ecdsa"` | `"pq"`). In PQ mode, `get_address`
 returns only the public key plus `auth_type` / `witness_script` (the library
 derives the address) and signing uses `sign_tx` (raw transaction) instead of
 `sign_psbt`. `sign_tx` signs generic AuthScript v1 inputs only.
@@ -919,7 +944,7 @@ Main class for device interaction.
 | `getAddressFamily(addr)` | `"legacy"` \| `"authscript"` \| `"pq"` \| `"ecdsa"` |
 | `decodeAddress(addr)` | Decode any address (`{ type, family, witnessVersion, network, commitment \| hash, … }`) |
 | `encodeDestinationScript(addr)` | Output scriptPubKey for any supported address |
-| `publicKeyToAddress(pubkeyHex, { network, keyType, witnessVersion? })` | Derive an address from a public key + mode (`pq`: v1 `nc1p…` by default, `witnessVersion: 2` for `pq1z…`) |
+| `publicKeyToAddress(pubkeyHex, { network, keyType, witnessVersion? })` | Derive an address from a public key + mode (`ecdsa`: `nq1r…`/`tnq1r…`; `pq`: v1 `nc1p…` by default, `witnessVersion: 2` for `pq1z…`) |
 | `pqAddressFromPublicKey(pubkey, params)` | PQ address in the family of `params` (`getPQNetworkParams(network, 1 \| 2)`) |
 | `ecdsaAddressFromPublicKey(pubkey33, network)` | Strict ECDSA v3 address (`nq1r…`/`tnq1r…`) |
 | `authScriptCommitment(opts)` / `pqCommitment` / `ecdsaCommitment` | Versioned AuthScript commitments |
@@ -1032,6 +1057,23 @@ those strings. The reviewed firmware reads `amount` using ArduinoJson
 ArduinoJson parser was checked on the host up to MAX_MONEY; this does not replace
 an on-device signing and display check of the firmware installed on your ESP32.
 No global bigint JSON serializer is required.
+
+## Upgrading to 0.12.0
+
+Supports NeuraiHW devices in ECDSA mode (strict witness v3 at `m/84'`). No
+breaking change for `legacy` and `pq` devices.
+
+- `KeyType` gains `"ecdsa"`. Code that switches on `info.key_type` /
+  `getAddress().type` must handle it; until it does, treating it as `legacy`
+  derives the wrong (P2PKH) addresses.
+- `setupSeed({ keyType: "ecdsa" })` provisions an ECDSA wallet; it throws
+  `"ECDSA key type requires testnet"` on mainnet and rejects unknown key types
+  before contacting the device.
+- `getAddress()` in ECDSA mode checks the device's `tnq1r…` address against
+  its pubkey and fills `commitment` / `authDescriptor`. A reply without `type`
+  whose path starts with `m/84'` is read as `ecdsa`.
+- `publicKeyToAddress(pubkey, { keyType: "ecdsa" })` returns the strict v3
+  address; `resolveNetwork(network, "ecdsa")` returns `xna` / `xna-test`.
 
 ## Upgrading to 0.11.0
 

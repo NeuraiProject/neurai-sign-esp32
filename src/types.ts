@@ -170,7 +170,7 @@ export interface IDeviceInfo {
 
 export interface IAddressResponse {
   status: string;
-  /** Address type: legacy P2PKH or PQ AuthScript. */
+  /** Address type: legacy P2PKH, strict ECDSA witness v3 or PQ AuthScript. */
   type?: KeyType;
   /**
    * Neurai address. In PQ mode the device returns only `pubkey`; the library
@@ -179,7 +179,7 @@ export interface IAddressResponse {
    * device reports witness version 2).
    */
   address: string;
-  /** Compressed secp256k1 pubkey (33B, legacy) or raw ML-DSA-44 pubkey (1312B, PQ), hex. */
+  /** Compressed secp256k1 pubkey (33B, legacy/ecdsa) or raw ML-DSA-44 pubkey (1312B, PQ), hex. */
   pubkey: string;
   path: string;
   // ── PQ-only (present when type === "pq") ──
@@ -198,9 +198,9 @@ export interface IAddressResponse {
    * current firmware uses) or 2 (strict PQ). Normalized from `witness_version`.
    */
   witnessVersion?: 1 | 2;
-  /** 32-byte AuthScript commitment (hex), derived by the library. */
+  /** 32-byte AuthScript commitment (hex), derived by the library (PQ and ECDSA). */
   commitment?: string;
-  /** auth_descriptor (hex), derived by the library. */
+  /** auth_descriptor (hex), derived by the library (PQ and ECDSA). */
   authDescriptor?: string;
   // ── Raw firmware field names (the NeuraiHW JSON protocol uses snake_case) ──
   /** As sent by the firmware; read into {@link authType}. */
@@ -268,7 +268,7 @@ export interface ISetupSeedOptions {
   mnemonic: string;
   /** Chain network. REQUIRED by the firmware (no defaults). */
   network: Network;
-  /** Key scheme. REQUIRED by the firmware. `pq` is testnet-only. */
+  /** Key scheme. REQUIRED by the firmware. `ecdsa` and `pq` are testnet-only. */
   keyType: KeyType;
 }
 
@@ -604,13 +604,15 @@ export interface ISerialOptions {
  * Public API model: two orthogonal axes.
  * - `Network`  — the chain network (mainnet / testnet).
  * - `KeyType`  — the key/signature scheme the device operates in
- *   (`legacy` = ECDSA/secp256k1 P2PKH, `pq` = ML-DSA-44 AuthScript).
+ *   (`legacy` = secp256k1 P2PKH at m/44', `ecdsa` = secp256k1 strict
+ *   AuthScript witness v3 `nq1r…` / `tnq1r…` at m/84', `pq` = ML-DSA-44
+ *   AuthScript). `ecdsa` and `pq` are testnet-only.
  *
  * The device declares both via `info` (`network` + `key_type`); the library
  * routes accordingly. See docs/pq-protocol-design.md.
  */
 export type Network = "mainnet" | "testnet";
-export type KeyType = "legacy" | "pq";
+export type KeyType = "legacy" | "ecdsa" | "pq";
 
 /**
  * Internal resolved identifier used to pick bitcoinjs-lib params / HRP / coin

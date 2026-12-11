@@ -449,6 +449,8 @@ export function encodeDestinationScript(address: string): Buffer {
 /**
  * Derive a Neurai address from the public key the device exposes plus the mode.
  * - legacy: base58check(versionByte || HASH160(compressed secp256k1 pubkey))
+ * - ecdsa:  strict ECDSA witness v3 `nq1r…` / `tnq1r…` of a compressed
+ *           secp256k1 pubkey (see ecdsaAddressFromPublicKey)
  * - pq:     AuthScript bech32m address (see pqAddressFromPublicKey) — generic
  *           v1 `nc1p…` / `tnc1p…` by default, strict v2 `pq1z…` with
  *           `witnessVersion: 2` (witnessScript must then stay "51").
@@ -464,6 +466,9 @@ export function publicKeyToAddress(
       getPQNetworkParams(opts.network, opts.witnessVersion ?? 1),
       opts.witnessScript ?? DEFAULT_WITNESS_SCRIPT_HEX
     );
+  }
+  if (opts.keyType === "ecdsa") {
+    return ecdsaAddressFromPublicKey(pubkey, opts.network);
   }
   const bjs = getNetwork(resolveNetwork(opts.network, "legacy"));
   return bitcoin.address.toBase58Check(hash160(pubkey), bjs.pubKeyHash);

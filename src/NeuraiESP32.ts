@@ -26,6 +26,8 @@ import { Buffer } from "buffer";
 import { assertDeviceCanSignPSBT, buildPSBT, finalizeSignedPSBT } from "./psbt.js";
 import {
   DEFAULT_WITNESS_SCRIPT_HEX,
+  ecdsaAuthDescriptor,
+  ecdsaCommitment,
   normalizeDeviceAuthScriptAddress,
   pqAuthDescriptor,
   pqCommitment,
@@ -189,8 +191,14 @@ export class NeuraiESP32 {
     if (words.length !== 12 && words.length !== 24) {
       throw new Error("Mnemonic must be 12 or 24 words");
     }
+    if (options.keyType !== "legacy" && options.keyType !== "ecdsa" && options.keyType !== "pq") {
+      throw new Error("Key type must be 'legacy', 'ecdsa' or 'pq'");
+    }
     if (options.keyType === "pq" && options.network !== "testnet") {
       throw new Error("PQ key type requires testnet");
+    }
+    if (options.keyType === "ecdsa" && options.network !== "testnet") {
+      throw new Error("ECDSA key type requires testnet");
     }
 
     // 60 s on-device approval window + margin.
@@ -263,8 +271,13 @@ export class NeuraiESP32 {
    *
    * The device exposes only the public key of its single address; this method
    * derives the corresponding Neurai address from that pubkey + the device mode
-   * (legacy P2PKH or PQ AuthScript) and fills it in, so consumers always get a
-   * ready-to-use `address`. See docs/pq-protocol-design.md §3.
+   * (legacy P2PKH, strict ECDSA witness v3 or PQ AuthScript) and fills it in,
+   * so consumers always get a ready-to-use `address`. See
+   * docs/pq-protocol-design.md §3.
+   *
+   * ECDSA mode: the address is the strict witness v3 form (`nq1r…` /
+   * `tnq1r…`) of the m/84' key; `commitment` and `authDescriptor` are filled
+   * in, and an address the device reports must match its pubkey.
    *
    * PQ mode: the firmware sends `auth_type` / `witness_script` (snake_case);
    * they are read into `authType` / `witnessScript` (camelCase is accepted
@@ -285,7 +298,9 @@ export class NeuraiESP32 {
       res.type ??
       (res.path?.startsWith("m_pq")
         ? "pq"
-        : this.deviceInfo?.key_type ?? "legacy");
+        : res.path?.startsWith("m/84'")
+          ? "ecdsa"
+          : this.deviceInfo?.key_type ?? "legacy");
     const network = this.networkAxis(res.path);
     res.type = keyType;
 
@@ -309,6 +324,14 @@ export class NeuraiESP32 {
       res.address = res.address
         ? normalizeDeviceAuthScriptAddress(res.address)
         : publicKeyToAddress(res.pubkey, { network, keyType, witnessScript, witnessVersion });
+    } else if (keyType === "ecdsa") {
+      const derived = publicKeyToAddress(res.pubkey, { network, keyType });
+      if (res.address && res.address !== derived) {
+        throw new Error(`The device reported ${res.address}, but its public key gives ${derived}`);
+      }
+      res.address = derived;
+      res.commitment = ecdsaCommitment(res.pubkey).toString("hex");
+      res.authDescriptor = ecdsaAuthDescriptor(res.pubkey).toString("hex");
     } else {
       res.address =
         res.address || publicKeyToAddress(res.pubkey, { network, keyType });
@@ -876,8 +899,9 @@ export class NeuraiESP32 {
   }
 
   /**
-   * Unified signing entry point. Routes by the device key type (legacy ECDSA
-   * via PSBT/`sign_psbt`, or PQ ML-DSA via a raw transaction/`sign_tx`).
+   * Unified signing entry point. Routes by the device key type (legacy P2PKH
+   * and strict ECDSA witness v3 via PSBT/`sign_psbt`, or PQ ML-DSA via a raw
+   * transaction/`sign_tx`).
    * `keyType` can be forced; otherwise it is taken from `info().key_type`.
    * See docs/pq-protocol-design.md.
    */

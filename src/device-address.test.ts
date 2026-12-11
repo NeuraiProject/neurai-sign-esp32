@@ -125,6 +125,48 @@ describe("getAddress (PQ mode)", () => {
   });
 });
 
+// NeuraiHW in ECDSA mode with the "abandon … about" seed on testnet
+// (ESP32-testing test/hw/goldens.json, checked against neurai-key 5 `xna-test`).
+const ECDSA_PATH = "m/84'/1'/0'/0/0";
+const ECDSA_PUBKEY = "02e7ab2537b5d49e970309aae06e9e49f36ce1c9febbd44ec8e0d1cca0b4f9c319";
+const ECDSA_ADDRESS = "tnq1r0c9zl485wv7wcfutxfyv8k2ltpfk5hdyp3s7g4chlphx8d2m6npqwxvjya";
+
+describe("getAddress (ECDSA mode)", () => {
+  it("checks the device's tnq1r… address against its pubkey and fills the commitment", async () => {
+    // Exactly what NeuraiHW Protocol.cpp handleGetAddress sends in ECDSA mode.
+    const { device } = deviceWith([
+      { status: "success", type: "ecdsa", address: ECDSA_ADDRESS, pubkey: ECDSA_PUBKEY, path: ECDSA_PATH } as DeviceResponse,
+    ]);
+    const res = await device.getAddress();
+    expect(res.type).toBe("ecdsa");
+    expect(res.address).toBe(ECDSA_ADDRESS);
+    expect(res.commitment).toMatch(/^[0-9a-f]{64}$/);
+    expect(res.authDescriptor).toMatch(/^02[0-9a-f]{40}$/);
+  });
+
+  it("derives the address when the device sends only the pubkey, inferring the type from m/84'", async () => {
+    const { device } = deviceWith([
+      { status: "success", pubkey: ECDSA_PUBKEY, path: ECDSA_PATH } as DeviceResponse,
+    ]);
+    const res = await device.getAddress();
+    expect(res.type).toBe("ecdsa");
+    expect(res.address).toBe(ECDSA_ADDRESS);
+  });
+
+  it("rejects an address that does not belong to the reported pubkey", async () => {
+    const { device } = deviceWith([
+      {
+        status: "success",
+        type: "ecdsa",
+        address: "tnq1rq5h3dh4nkqpz6pr3ug0vjz8ktadvgtfm2pzdn6t3qmh2n8h2k2ksn2m2a4",
+        pubkey: ECDSA_PUBKEY,
+        path: ECDSA_PATH,
+      } as DeviceResponse,
+    ]);
+    await expect(device.getAddress()).rejects.toThrow(/its public key gives/);
+  });
+});
+
 describe("getInfo", () => {
   it("re-encodes the tnq1p… address of pre-0.2.0 PQ firmware", async () => {
     const { device } = deviceWith([
