@@ -34,10 +34,25 @@ function previousTx(script: Uint8Array, version = 2) {
   return { hex, txid: computeTxid(hex) };
 }
 
-function psbtFor(prev: { hex: string; txid: string }, extra: { sighashType?: number; witnessScript?: string } = {}) {
+/** A Seldon v1 private withdrawal (no inputs, version "SLD1"): the action, then the payout. */
+function seldonWithdrawal(script: Uint8Array) {
+  const hex = serializeTransaction({
+    version: 0x31444c53,
+    inputs: [],
+    outputs: [
+      { valueSats: 0n, scriptPubKeyHex: "6a04534c4431" },
+      { valueSats: 500000n, scriptPubKeyHex: Buffer.from(script).toString("hex") },
+    ],
+    vrefin: [],
+    locktime: 0,
+  });
+  return { hex, txid: computeTxid(hex), vout: 1 };
+}
+
+function psbtFor(prev: { hex: string; txid: string; vout?: number }, extra: { sighashType?: number; witnessScript?: string } = {}) {
   const raw = serializeTransaction({
     version: 2,
-    inputs: [{ txid: prev.txid, vout: 0, scriptSigHex: "", sequence: 0xffffffff }],
+    inputs: [{ txid: prev.txid, vout: prev.vout ?? 0, scriptSigHex: "", sequence: 0xffffffff }],
     outputs: [{ valueSats: 400000n, scriptPubKeyHex: p2pkh.toString("hex") }],
     vrefin: [],
     locktime: 0,
@@ -48,7 +63,7 @@ function psbtFor(prev: { hex: string; txid: string }, extra: { sighashType?: num
     inputs: [
       {
         txid: prev.txid,
-        vout: 0,
+        vout: prev.vout ?? 0,
         rawTxHex: prev.hex,
         pubkey: pubkeyHex,
         masterFingerprint: FINGERPRINT,
@@ -256,11 +271,15 @@ describe("what is sent to the device", () => {
 
   it("refuses before sending what the firmware cannot sign, and sends the rest", async () => {
     const v3 = psbtFor(previousTx(p2pkh, 3)).psbt;
+    const privateWithdrawal = psbtFor(seldonWithdrawal(p2pkh)).psbt;
     const withCovenant = psbtFor(previousTx(p2pkh), { witnessScript: "c0ffee" }).psbt;
     const supported = psbtFor(previousTx(p2pkh)).psbt;
     const { device, sent } = deviceWith([{ status: "success", psbt: deviceAnswer(supported), signed_inputs: 1 } as DeviceResponse]);
 
     await expect(device.signPsbt(v3)).rejects.toThrow(/previous transaction of input #0 is version 3/);
+    await expect(device.signPsbt(privateWithdrawal)).rejects.toThrow(
+      /previous transaction of input #0 is a Seldon v1 private withdrawal/
+    );
     await expect(device.signPsbt(withCovenant)).rejects.toThrow(/witnessScript/);
     expect(sent).toEqual([]);
 

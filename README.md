@@ -797,8 +797,8 @@ oldest release the declarations support).
 Each UTXO requires the `rawTxHex` field — the full raw hex of the previous
 transaction. This is needed because P2PKH inputs use `nonWitnessUtxo` in the
 PSBT spec. Any Neurai transaction version is accepted, version 3 (NIP-014
-reference inputs) included, and it must hash to the txid the input spends. You
-can get it from your Neurai node:
+reference inputs) and Seldon v1 private spends included, and it must hash to
+the txid the input spends. You can get it from your Neurai node:
 
 ```javascript
 const rawTxHex = await rpc("getrawtransaction", [txid]);
@@ -1014,7 +1014,8 @@ input's `sighashType` is rejected (it is no longer adjusted).
 ### `assertDeviceCanSignPSBT(base64)`
 
 Throws for what the NeuraiHW firmware cannot sign: a version-3 transaction, a
-version-3 previous transaction, an input with a `witnessScript`.
+version-3 previous transaction, a previous transaction that is a Seldon v1
+private withdrawal, an input with a `witnessScript`.
 `NeuraiESP32.signPsbt` calls it before sending anything to the device.
 
 ### `validatePSBT(base64, network)`
@@ -1083,6 +1084,15 @@ those strings. The reviewed firmware reads `amount` using ArduinoJson
 ArduinoJson parser was checked on the host up to MAX_MONEY; this does not replace
 an on-device signing and display check of the firmware installed on your ESP32.
 No global bigint JSON serializer is required.
+
+## Upgrading to 0.13.1
+
+Reads previous transactions that are Seldon v1 private spends (Neurai 0.9.0
+Positronic), with `@neuraiproject/neurai-create-transaction` `^0.10.2`. A PSBT
+that spends the payout of a private withdrawal can be built for a Neurai
+Connect signer; before, building it failed. NeuraiHW firmware cannot read that
+transaction, so `assertDeviceCanSignPSBT` and `NeuraiESP32.signPsbt` refuse it
+with their own message.
 
 ## Upgrading to 0.13.0
 

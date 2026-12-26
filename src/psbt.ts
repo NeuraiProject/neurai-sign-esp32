@@ -266,7 +266,8 @@ export function validatePSBT(psbtBase64: string, network: NetworkType): boolean 
 /**
  * Reject, before anything reaches the device, what the NeuraiHW firmware
  * (uNeurai `PSBT`) cannot sign: a version-3 transaction or previous
- * transaction (it does not read NIP-014 reference inputs) and inputs with a
+ * transaction (it does not read NIP-014 reference inputs), a previous
+ * transaction that is a Seldon v1 private spend, and inputs with a
  * `witnessScript` (it would sign them with a Bitcoin segwit sighash).
  */
 export function assertDeviceCanSignPSBT(psbtBase64: string): void {
@@ -277,10 +278,18 @@ export function assertDeviceCanSignPSBT(psbtBase64: string): void {
     );
   }
   decoded.inputs.forEach((input, index) => {
-    if (input.previousTx !== undefined && parseTransaction(input.previousTx).version === 3) {
+    const previous = input.previousTx === undefined ? undefined : parseTransaction(input.previousTx);
+    if (previous?.version === 3) {
       throw new Error(
         `NeuraiHW cannot sign this transaction: the previous transaction of input #${index} is version 3, ` +
           "which its firmware cannot read"
+      );
+    }
+    // No other transaction lacks inputs.
+    if (previous?.inputs.length === 0) {
+      throw new Error(
+        `NeuraiHW cannot sign this transaction: the previous transaction of input #${index} is a Seldon v1 private ` +
+          "withdrawal, which its firmware cannot read"
       );
     }
     if (input.witnessScript !== undefined) {

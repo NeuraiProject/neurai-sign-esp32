@@ -1,6 +1,6 @@
 {
   "name": "@neuraiproject/neurai-sign-esp32",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Create and sign PSBTs for Neurai via ESP32 hardware wallet",
   "type": "module",
   "main": "dist/index.cjs",
@@ -60,7 +60,7 @@
   },
   "homepage": "https://github.com/neuraiproject/neurai-sign-esp32#readme",
   "dependencies": {
-    "@neuraiproject/neurai-create-transaction": "^0.10.0",
+    "@neuraiproject/neurai-create-transaction": "^0.10.2",
     "bech32": "^2.0.0",
     "bitcoinjs-lib": "7.0.5",
     "buffer": "^6.0.3",
