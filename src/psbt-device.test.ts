@@ -280,6 +280,7 @@ describe("what is sent to the device", () => {
     await expect(device.signPsbt(privateWithdrawal)).rejects.toThrow(
       /previous transaction of input #0 is a Seldon v1 private withdrawal/
     );
+    expect(() => assertDeviceCanSignPSBT(privateWithdrawal, ["seldon_v1_prevout"])).toThrow(/ECDSA v3 payout/);
     await expect(device.signPsbt(withCovenant)).rejects.toThrow(/witnessScript/);
     expect(sent).toEqual([]);
 

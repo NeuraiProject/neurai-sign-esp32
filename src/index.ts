@@ -32,6 +32,7 @@ export type { DepinDeviceErrorCode } from "./depin-errors.js";
 // PSBT utilities
 export {
   assertDeviceCanSignPSBT,
+  SELDON_PREVOUT_CAPABILITY,
   buildPSBT,
   buildPSBTFromRawTransaction,
   finalizePSBT,

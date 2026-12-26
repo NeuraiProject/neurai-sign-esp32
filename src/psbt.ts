@@ -263,14 +263,10 @@ export function validatePSBT(psbtBase64: string, network: NetworkType): boolean 
   }
 }
 
-/**
- * Reject, before anything reaches the device, what the NeuraiHW firmware
- * (uNeurai `PSBT`) cannot sign: a version-3 transaction or previous
- * transaction (it does not read NIP-014 reference inputs), a previous
- * transaction that is a Seldon v1 private spend, and inputs with a
- * `witnessScript` (it would sign them with a Bitcoin segwit sighash).
- */
-export function assertDeviceCanSignPSBT(psbtBase64: string): void {
+export const SELDON_PREVOUT_CAPABILITY = "seldon_v1_prevout";
+
+/** Sign an ECDSA v3 withdrawal payout only on firmware that announced support. */
+export function assertDeviceCanSignPSBT(psbtBase64: string, capabilities: readonly string[] = []): void {
   const decoded = decodePsbt(psbtBase64);
   if (decoded.unsignedTx.version === 3) {
     throw new Error(
@@ -287,10 +283,19 @@ export function assertDeviceCanSignPSBT(psbtBase64: string): void {
     }
     // No other transaction lacks inputs.
     if (previous?.inputs.length === 0) {
-      throw new Error(
-        `NeuraiHW cannot sign this transaction: the previous transaction of input #${index} is a Seldon v1 private ` +
-          "withdrawal, which its firmware cannot read"
-      );
+      if (!Array.isArray(capabilities) || !capabilities.includes(SELDON_PREVOUT_CAPABILITY)) {
+        throw new Error(
+          `NeuraiHW cannot sign this transaction: the previous transaction of input #${index} is a Seldon v1 private ` +
+            "withdrawal. Call ping() first and check for seldon_v1_prevout"
+        );
+      }
+      const [carrier, payout] = previous.outputs;
+      if (previous.version !== 0x31444c53 || previous.locktime !== 0 || previous.outputs.length !== 2 ||
+          decoded.unsignedTx.inputs[index].vout !== 1 || carrier.valueSats !== 0n ||
+          !/^6a4dd50a534c443103[0-9a-f]{5536}$/.test(carrier.scriptPubKeyHex) ||
+          !/^5320[0-9a-f]{64}$/.test(payout.scriptPubKeyHex) || payout.valueSats <= 0n) {
+        throw new Error("Expected an ECDSA v3 payout of a Seldon v1 withdrawal");
+      }
     }
     if (input.witnessScript !== undefined) {
       throw new Error(

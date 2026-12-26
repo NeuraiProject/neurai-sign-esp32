@@ -1011,12 +1011,23 @@ is read as the minimal form `uNeurai` writes, and only if its transaction is
 byte for byte the original one. A signature whose sighash byte differs from the
 input's `sighashType` is rejected (it is no longer adjusted).
 
-### `assertDeviceCanSignPSBT(base64)`
+### `assertDeviceCanSignPSBT(base64, capabilities)`
 
-Throws for what the NeuraiHW firmware cannot sign: a version-3 transaction, a
-version-3 previous transaction, a previous transaction that is a Seldon v1
-private withdrawal, an input with a `witnessScript`.
-`NeuraiESP32.signPsbt` calls it before sending anything to the device.
+Call `await device.ping()` on each connection. In 0.14.0, `signPsbt` accepts
+an input spending output 1 of a Seldon withdrawal to strict ECDSA v3 when
+the connected firmware advertises `seldon_v1_prevout`. With older firmware
+or without a handshake it stops before sending the PSBT. Version-3 transactions,
+version-3 previous transactions and covenant inputs remain unsupported.
+A v3 witness program and a version-3 transaction are independent concepts.
+
+Firmware integrators should link uNeurai 0.4.0 or later, test a full PSBT
+round trip, and add this entry to the capabilities array in the ping handler.
+
+```cpp
+#ifdef UNEURAI_SELDON_V1_PREVOUT
+    caps.add("seldon_v1_prevout");
+#endif
+```
 
 ### `validatePSBT(base64, network)`
 

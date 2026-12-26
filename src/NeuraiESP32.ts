@@ -128,6 +128,7 @@ export class NeuraiESP32 {
   }
 
   async connect(): Promise<void> {
+    this.pingInfo = null;
     await this.serial.open();
   }
 
@@ -148,6 +149,7 @@ export class NeuraiESP32 {
    * callers that must support such firmware can catch and fall back to `getInfo`.
    */
   async ping(): Promise<IPingResponse> {
+    this.pingInfo = null;
     // `ping` replies instantly (no user approval), so a short timeout is enough.
     const response = await this.serial.sendCommand({ action: "ping" }, 5000);
 
@@ -939,7 +941,7 @@ export class NeuraiESP32 {
     psbtBase64: string,
     display?: ISigningDisplayMetadata
   ): Promise<ISignPsbtResponse> {
-    assertDeviceCanSignPSBT(psbtBase64);
+    assertDeviceCanSignPSBT(psbtBase64, this.pingInfo?.capabilities);
     const response = await this.serial.sendCommandFinal(
       {
         action: "sign_psbt",
